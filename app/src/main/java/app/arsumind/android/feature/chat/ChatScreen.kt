@@ -430,6 +430,33 @@ fun ChatScreen(
                         verticalArrangement = Arrangement.spacedBy(16.dp)
                     ) {
                         items(state.messages, key = { it.id }) { msg ->
+                            val detectedHtml = remember(msg.id, msg.content, msg.state) {
+                                if (msg.role == MessageRole.ASSISTANT.name && msg.state == TurnState.COMPLETE.name) {
+                                    app.arsumind.android.core.export.HtmlBlockExtractor.detect(msg.content)
+                                } else null
+                            }
+                            var autoConverting by remember(msg.id) { mutableStateOf(false) }
+                            var autoError by remember(msg.id) { mutableStateOf<String?>(null) }
+                            if (detectedHtml != null && fileManager != null && linked[msg.id].isNullOrEmpty()) {
+                                LaunchedEffect(msg.id) {
+                                    autoConverting = true
+                                    autoError = null
+                                    fileManager.saveAutoPdfFromHtml(
+                                        title = detectedHtml.title,
+                                        html = detectedHtml.html,
+                                        chatId = state.chatId,
+                                        messageId = msg.id
+                                    ).onSuccess { res ->
+                                        snackbar.showSnackbar(
+                                            if (hl) "${res.entity.name} PDF ban gayi (${res.pageCount} page)"
+                                            else "Saved ${res.entity.name} (${res.pageCount} page(s))"
+                                        )
+                                    }.onFailure { err ->
+                                        autoError = err.message ?: "PDF conversion failed."
+                                    }
+                                    autoConverting = false
+                                }
+                            }
                             MessageItemView(
                                 message = msg,
                                 hasFiles = !linked[msg.id].isNullOrEmpty(),
@@ -458,6 +485,21 @@ fun ChatScreen(
                                 onLinkClick = { url -> viewModel.requestOpenLink(url) },
                                 onCopiedCode = { scope.launch { snackbar.showSnackbar(s.copied) } }
                             )
+                            if (autoConverting) {
+                                Text(
+                                    text = if (hl) "HTML se PDF automatically ban rahi hai..." else "Converting HTML to PDF automatically...",
+                                    style = ArsuType.metadata,
+                                    color = colors.cyanFocus,
+                                    modifier = Modifier.padding(top = 4.dp)
+                                )
+                            } else if (autoError != null) {
+                                Text(
+                                    text = autoError.orEmpty(),
+                                    style = ArsuType.metadata,
+                                    color = colors.errorBlocked,
+                                    modifier = Modifier.padding(top = 4.dp)
+                                )
+                            }
                             if (fileManager != null) {
                                 linked[msg.id].orEmpty().forEach { file ->
                                     androidx.compose.runtime.key(file.id) {
@@ -1015,15 +1057,34 @@ private fun MessageItemView(
             }
 
             var preview by remember(message.id) { mutableStateOf(false) }
-            val fold = hasFiles && message.content.startsWith("# ") && message.state == TurnState.COMPLETE.name &&
-                !message.content.contains("Save nahi hua") && !message.content.contains("Could not save")
+            val htmlDoc = remember(message.id, message.content, message.state) {
+                if (message.state == TurnState.COMPLETE.name) app.arsumind.android.core.export.HtmlBlockExtractor.detect(message.content) else null
+            }
+            val fold = (hasFiles && message.content.startsWith("# ") && message.state == TurnState.COMPLETE.name &&
+                !message.content.contains("Save nahi hua") && !message.content.contains("Could not save")) ||
+                htmlDoc != null
             if (fold) {
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    Text(message.content.substringBefore('\n').removePrefix("# "), modifier = Modifier.weight(1f),
-                        style = ArsuType.button, color = colors.primaryText, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    Text(
+                        text = htmlDoc?.title ?: message.content.substringBefore('\n').removePrefix("# "),
+                        modifier = Modifier.weight(1f),
+                        style = ArsuType.button,
+                        color = colors.primaryText,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
                     TextButton(onClick = { preview = !preview }) {
-                        Text(if (preview) s.close else "Preview", color = colors.cyanFocus)
+                        Text(
+                            text = if (preview) s.close else if (htmlDoc != null) "View HTML" else "Preview",
+                            color = colors.cyanFocus
+                        )
                     }
+                }
+                val noteOutside = remember(htmlDoc, message.content) {
+                    if (htmlDoc != null) app.arsumind.android.core.export.HtmlBlockExtractor.textOutsideHtml(message.content) else ""
+                }
+                if (noteOutside.isNotBlank() && !preview) {
+                    Text(noteOutside.take(280), style = ArsuType.metadata, color = colors.secondaryText)
                 }
             }
             if ((!fold || preview) && message.content.isNotBlank()) {

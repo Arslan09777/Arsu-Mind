@@ -323,18 +323,51 @@ fun DocumentStudioScreen(
             // Real Code-Driven Exports
             item {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    var autoPdfBusy by remember { mutableStateOf(false) }
                     Button(
+                        enabled = !autoPdfBusy,
                         onClick = {
-                            WebViewPdfExporter.launchPrintToPdf(context, spec, content, rawHtmlMode) { msg ->
-                                scope.launch { snackbar.showSnackbar(msg) }
+                            autoPdfBusy = true
+                            scope.launch {
+                                val fullHtml = app.arsumind.android.core.export.HtmlDocumentRenderer.render(spec, content, rawHtmlMode)
+                                container.fileManager.saveAutoPdfFromHtml(
+                                    title = spec.title,
+                                    html = fullHtml,
+                                    pageSize = spec.pageSize,
+                                    orientation = spec.orientation
+                                ).onSuccess { res ->
+                                    snackbar.showSnackbar("Saved ${res.entity.name} (${res.pageCount} page(s), ${res.entity.sizeBytes / 1024} KB)")
+                                    onOpenFiles()
+                                }.onFailure { err ->
+                                    snackbar.showSnackbar("Auto PDF failed: ${err.message ?: "error"}")
+                                }
+                                autoPdfBusy = false
                             }
                         },
                         colors = ButtonDefaults.buttonColors(containerColor = colors.primary, contentColor = colors.onPrimary),
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Icon(Icons.Rounded.Print, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Icon(Icons.Rounded.PictureAsPdf, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(6.dp))
-                        Text(if (isHl) "Designer PDF (Custom Colors & CSS)" else "Export Designer PDF (WebView)")
+                        Text(
+                            when {
+                                autoPdfBusy -> if (isHl) "PDF ban rahi hai..." else "Generating PDF..."
+                                isHl -> "Auto PDF Banao (Direct Save)"
+                                else -> "Create PDF Automatically"
+                            }
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            WebViewPdfExporter.launchPrintToPdf(context, spec, content, rawHtmlMode) { msg ->
+                                scope.launch { snackbar.showSnackbar(msg) }
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Rounded.Print, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(if (isHl) "System Print Dialog (Vector PDF)" else "System Print Dialog")
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                         OutlinedButton(

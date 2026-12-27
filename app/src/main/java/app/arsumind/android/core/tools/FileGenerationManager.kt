@@ -28,6 +28,25 @@ class FileGenerationManager(
     fun watchFiles(chat: String) = db?.generatedFileDao()?.observeForChat(chat)
         ?: kotlinx.coroutines.flow.flowOf(emptyList<GeneratedFileEntity>())
 
+    suspend fun saveAutoPdfFromHtml(
+        title: String,
+        html: String,
+        pageSize: app.arsumind.android.core.export.DocPageSize = app.arsumind.android.core.export.DocPageSize.A4,
+        orientation: app.arsumind.android.core.export.DocOrientation = app.arsumind.android.core.export.DocOrientation.PORTRAIT,
+        chatId: String? = null,
+        messageId: String? = null
+    ): Result<app.arsumind.android.core.export.AutoPdfResult> =
+        app.arsumind.android.core.export.AutoHtmlPdfRenderer.convertAndSave(
+            context = context,
+            db = db,
+            title = title,
+            html = html,
+            pageSize = pageSize,
+            orientation = orientation,
+            chatId = chatId,
+            messageId = messageId
+        )
+
     private suspend fun register(entity: GeneratedFileEntity) {
         try {
             AgentExecutor.verify(entity)
