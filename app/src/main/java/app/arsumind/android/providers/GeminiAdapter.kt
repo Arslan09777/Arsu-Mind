@@ -6,6 +6,7 @@ import app.arsumind.android.core.network.SseParser
 import app.arsumind.android.core.security.HostValidationResult
 import app.arsumind.android.core.security.HostValidator
 import app.arsumind.android.domain.ApiErrorKind
+import app.arsumind.android.domain.ChatTurnMessage
 import app.arsumind.android.domain.Constants
 import app.arsumind.android.domain.CostEvidence
 import app.arsumind.android.domain.CostStatus
@@ -339,7 +340,18 @@ class GeminiAdapter(
         val systemText = request.messages
             .filter { it.role == MessageRole.SYSTEM }
             .joinToString("\n\n") { it.content }
-        val nonSystem = request.messages.filter { it.role != MessageRole.SYSTEM }
+        val nonSystem = mutableListOf<ChatTurnMessage>()
+        request.messages
+            .filter { it.role != MessageRole.SYSTEM && (it.content.isNotBlank() || it.attachments.isNotEmpty()) }
+            .forEach { msg ->
+                if (nonSystem.isEmpty() && msg.role == MessageRole.ASSISTANT) return@forEach
+                val last = nonSystem.lastOrNull()
+                if (last != null && last.role == msg.role && last.attachments.isEmpty() && msg.attachments.isEmpty()) {
+                    nonSystem[nonSystem.lastIndex] = last.copy(content = "${last.content}\n\n${msg.content}")
+                } else {
+                    nonSystem.add(msg)
+                }
+            }
 
         return buildJsonObject {
             if (systemText.isNotBlank()) {

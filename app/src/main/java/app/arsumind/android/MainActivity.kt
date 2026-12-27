@@ -368,7 +368,8 @@ private fun MainAppShell(
                     onOpenDrawer = { scope.launch { drawerState.open() } },
                     onOpenModelsManager = { route = AppRoute.MODELS },
                     onOpenSettings = { route = AppRoute.SETTINGS },
-                    onOpenApiKeys = { route = AppRoute.API_KEYS }
+                    onOpenApiKeys = { route = AppRoute.API_KEYS },
+                    onOpenSearch = { route = AppRoute.SEARCH }
                 )
 
                 AppRoute.SEARCH -> HistorySearchScreen(

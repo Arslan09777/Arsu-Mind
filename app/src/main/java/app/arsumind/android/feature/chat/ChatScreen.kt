@@ -50,10 +50,13 @@ import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Menu
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.PhotoLibrary
+import androidx.compose.material.icons.rounded.PictureAsPdf
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material.icons.rounded.TableChart
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material.icons.rounded.Warning
 import androidx.compose.material3.AlertDialog
@@ -101,6 +104,7 @@ import app.arsumind.android.core.design.ArsuType
 import app.arsumind.android.core.design.CostStatusBadge
 import app.arsumind.android.core.design.MarkdownText
 import app.arsumind.android.core.design.StatusPill
+import app.arsumind.android.core.export.DocumentExporter
 import app.arsumind.android.core.security.HostValidator
 import app.arsumind.android.data.AttachmentEntity
 import app.arsumind.android.data.AttachmentStore
@@ -122,7 +126,8 @@ fun ChatScreen(
     onOpenDrawer: () -> Unit,
     onOpenModelsManager: () -> Unit,
     onOpenSettings: () -> Unit,
-    onOpenApiKeys: () -> Unit
+    onOpenApiKeys: () -> Unit,
+    onOpenSearch: () -> Unit = {}
 ) {
     val state by viewModel.uiState.collectAsState()
     val strictFree by viewModel.strictFreeEnabled.collectAsState()
@@ -238,8 +243,19 @@ fun ChatScreen(
 
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     IconButton(
+                        onClick = onOpenSearch,
+                        modifier = Modifier.size(44.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Search,
+                            contentDescription = s.navSearch,
+                            tint = colors.secondaryText,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                    IconButton(
                         onClick = { viewModel.startTemporaryChat() },
-                        modifier = Modifier.size(48.dp)
+                        modifier = Modifier.size(44.dp)
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.VisibilityOff,
@@ -250,7 +266,7 @@ fun ChatScreen(
                     }
                     IconButton(
                         onClick = { viewModel.startNewChat() },
-                        modifier = Modifier.size(48.dp)
+                        modifier = Modifier.size(44.dp)
                     ) {
                         Icon(Icons.Rounded.AddComment, contentDescription = s.newChat, tint = colors.primaryText)
                     }
@@ -347,6 +363,42 @@ fun ChatScreen(
                                         putExtra(Intent.EXTRA_TEXT, msg.content)
                                     }
                                     context.startActivity(Intent.createChooser(send, s.share))
+                                },
+                                onExportPdf = {
+                                    scope.launch {
+                                        DocumentExporter.exportPdfToShareUri(
+                                            context = context,
+                                            title = state.chatTitle.ifBlank { "ARSU Mind Report" },
+                                            content = msg.content
+                                        ).onSuccess { uri ->
+                                            val send = Intent(Intent.ACTION_SEND).apply {
+                                                type = "application/pdf"
+                                                putExtra(Intent.EXTRA_STREAM, uri)
+                                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                            }
+                                            context.startActivity(Intent.createChooser(send, s.exportPdf))
+                                        }.onFailure { err ->
+                                            snackbar.showSnackbar("PDF export failed: ${err.message ?: "error"}")
+                                        }
+                                    }
+                                },
+                                onExportCsv = {
+                                    scope.launch {
+                                        DocumentExporter.exportCsvToShareUri(
+                                            context = context,
+                                            title = state.chatTitle.ifBlank { "ARSU Mind Table" },
+                                            markdown = msg.content
+                                        ).onSuccess { uri ->
+                                            val send = Intent(Intent.ACTION_SEND).apply {
+                                                type = "text/csv"
+                                                putExtra(Intent.EXTRA_STREAM, uri)
+                                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                            }
+                                            context.startActivity(Intent.createChooser(send, s.exportExcelCsv))
+                                        }.onFailure { err ->
+                                            snackbar.showSnackbar("Excel/CSV export failed: ${err.message ?: "error"}")
+                                        }
+                                    }
                                 },
                                 onDelete = { viewModel.deleteMessage(msg) },
                                 onLinkClick = { url -> viewModel.requestOpenLink(url) },
@@ -560,25 +612,38 @@ fun ChatScreen(
         )
     }
 
-    // Image / Paid explicit confirmation dialog
+    // Image / Context / Text / Paid explicit confirmation dialog
     state.pendingConsent?.let { prompt ->
+        val titleText = when {
+            prompt.isPaidConfirmation -> s.paidConfirmTitle
+            prompt.isContextConsent -> s.allowContextTitle
+            prompt.isTextConsent -> s.allowTextTitle
+            else -> s.sharePhotoWith(prompt.candidate.providerName)
+        }
+        val bodyText = when {
+            prompt.isPaidConfirmation -> "${s.paidConfirmBody}\n\n${prompt.candidate.providerName} · ${prompt.candidate.modelDisplayName}"
+            prompt.isContextConsent -> "${s.allowContextBody}\n\n${prompt.candidate.providerName}"
+            prompt.isTextConsent -> "${s.allowTextBody}\n\n${prompt.candidate.providerName}"
+            else -> "${s.consentImages}: ${prompt.candidate.providerName} (${prompt.candidate.modelDisplayName})"
+        }
+        val confirmLabel = when {
+            prompt.isPaidConfirmation -> s.allowPaidOnce
+            prompt.isContextConsent || prompt.isTextConsent -> s.allowAndSend
+            else -> s.confirm
+        }
         AlertDialog(
             onDismissRequest = { viewModel.dismissConsentPrompt() },
             containerColor = colors.raisedSheet,
             title = {
                 Text(
-                    text = if (prompt.isPaidConfirmation) s.paidConfirmTitle else s.sharePhotoWith(prompt.candidate.providerName),
+                    text = titleText,
                     style = ArsuType.screenTitle,
                     color = colors.primaryText
                 )
             },
             text = {
                 Text(
-                    text = if (prompt.isPaidConfirmation) {
-                        "${s.paidConfirmBody}\n\n${prompt.candidate.providerName} · ${prompt.candidate.modelDisplayName}"
-                    } else {
-                        "${s.consentImages}: ${prompt.candidate.providerName} (${prompt.candidate.modelDisplayName})"
-                    },
+                    text = bodyText,
                     style = ArsuType.metadata.copy(fontSize = 14.sp),
                     color = colors.secondaryText
                 )
@@ -586,7 +651,7 @@ fun ChatScreen(
             confirmButton = {
                 TextButton(onClick = { viewModel.approvePendingConsentAndSend(language) }) {
                     Text(
-                        text = if (prompt.isPaidConfirmation) s.allowPaidOnce else s.confirm,
+                        text = confirmLabel,
                         color = if (prompt.isPaidConfirmation) colors.errorBlocked else colors.cyanFocus
                     )
                 }
@@ -771,6 +836,8 @@ private fun MessageItemView(
     onEditUser: () -> Unit,
     onBranch: () -> Unit,
     onShare: () -> Unit,
+    onExportPdf: () -> Unit,
+    onExportCsv: () -> Unit,
     onDelete: () -> Unit,
     onLinkClick: (String) -> Unit,
     onCopiedCode: () -> Unit
@@ -891,6 +958,27 @@ private fun MessageItemView(
                 )
             }
 
+            // Quick Excel/CSV chip automatically shown when AI reply contains a table
+            val hasTable = remember(message.content) {
+                message.content.contains('|') && DocumentExporter.hasMarkdownTable(message.content)
+            }
+            if (hasTable) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    StatusPill(
+                        label = s.exportExcelCsv,
+                        icon = Icons.Rounded.TableChart,
+                        tint = colors.freeSuccess,
+                        onClick = onExportCsv
+                    )
+                    StatusPill(
+                        label = s.exportPdf,
+                        icon = Icons.Rounded.PictureAsPdf,
+                        tint = colors.cyanFocus,
+                        onClick = onExportPdf
+                    )
+                }
+            }
+
             // Action bar
             Row(verticalAlignment = Alignment.CenterVertically) {
                 IconButton(onClick = onCopy, modifier = Modifier.size(40.dp)) {
@@ -916,6 +1004,18 @@ private fun MessageItemView(
                         onDismissRequest = { showMore = false },
                         containerColor = colors.raisedSheet
                     ) {
+                        if (message.content.isNotBlank()) {
+                            DropdownMenuItem(
+                                text = { Text(s.exportPdf, color = colors.primaryText) },
+                                leadingIcon = { Icon(Icons.Rounded.PictureAsPdf, contentDescription = null, tint = colors.cyanFocus) },
+                                onClick = { showMore = false; onExportPdf() }
+                            )
+                            DropdownMenuItem(
+                                text = { Text(s.exportExcelCsv, color = colors.primaryText) },
+                                leadingIcon = { Icon(Icons.Rounded.TableChart, contentDescription = null, tint = colors.freeSuccess) },
+                                onClick = { showMore = false; onExportCsv() }
+                            )
+                        }
                         DropdownMenuItem(
                             text = { Text(s.alternateReply, color = colors.primaryText) },
                             leadingIcon = { Icon(Icons.Rounded.Refresh, contentDescription = null, tint = colors.cyanFocus) },

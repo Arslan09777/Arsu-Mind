@@ -52,6 +52,8 @@ data class PendingConsentPrompt(
     val candidate: RouteCandidate,
     val isPaidConfirmation: Boolean,
     val isImageConsent: Boolean,
+    val isContextConsent: Boolean = false,
+    val isTextConsent: Boolean = false,
     val userText: String,
     val attachments: List<ChatAttachmentInput>,
     val parentId: String?
@@ -368,10 +370,14 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
         val prompt = _uiState.value.pendingConsent ?: return
         _uiState.update { it.copy(pendingConsent = null) }
         viewModelScope.launch {
-            if (prompt.isImageConsent) {
+            if (prompt.isImageConsent || prompt.isContextConsent || prompt.isTextConsent) {
                 repo?.updateProviderConsent(
                     prompt.candidate.providerId,
-                    prompt.candidate.consent.copy(allowImages = true)
+                    prompt.candidate.consent.copy(
+                        allowImages = prompt.candidate.consent.allowImages || prompt.isImageConsent,
+                        allowContext = prompt.candidate.consent.allowContext || prompt.isContextConsent,
+                        allowText = prompt.candidate.consent.allowText || prompt.isTextConsent
+                    )
                 )
             }
             sendMessageInternal(
@@ -573,9 +579,17 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
                 }
 
                 val excludedIds = setOfNotNull(reuseUserMessageId, replaceAssistantMessageId)
+                // Skip blank/failed turns so strict alternating-role APIs never receive empty assistant content.
                 val historyMessages = state.messages.filter {
                     it.id !in excludedIds &&
+                        it.content.isNotBlank() &&
                         (it.role == MessageRole.USER.name || it.role == MessageRole.ASSISTANT.name)
+                }
+                val lastAssistant = historyMessages.lastOrNull { it.role == MessageRole.ASSISTANT.name }
+                val stickyRouteKey = lastAssistant?.let { prev ->
+                    allCandidates.firstOrNull {
+                        it.providerId == prev.providerId && it.modelId == prev.modelId
+                    }?.let { SmartAutoRouter.routeKey(it) }
                 }
                 val gateCtx = GateRequestContext(
                     strictFreeEnabled = strictFree,
@@ -596,7 +610,7 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
                         prompt = text,
                         hasImages = attachments.isNotEmpty(),
                         estimatedPromptTokens = estPromptTokens,
-                        currentRouteKey = null,
+                        currentRouteKey = stickyRouteKey,
                         gateContext = gateCtx
                     ).map { it.candidate to it.reason }
                 } else {
@@ -620,15 +634,85 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
                 }
 
                 if (rankedRoutes.isEmpty()) {
+                    // Inspect exact denial reasons instead of always saying "No free model available"!
+                    val denials = allCandidates.mapNotNull { c ->
+                        val autoEval = CostPolicyGate.evaluate(c, gateCtx.copy(strictFreeEnabled = true, isAutoMode = isAuto))
+                        if (autoEval is GateDecision.Deny) c to autoEval else null
+                    }
+                    val missingContextCandidate = denials.firstOrNull { (c, d) ->
+                        d.reason == DenyReason.MISSING_CONTEXT_CONSENT &&
+                            CostPolicyGate.evaluate(
+                                c.copy(consent = c.consent.copy(allowContext = true)),
+                                gateCtx.copy(strictFreeEnabled = true, isAutoMode = isAuto)
+                            ) is GateDecision.Allow
+                    }?.first
+                    val missingTextCandidate = denials.firstOrNull { (c, d) ->
+                        d.reason == DenyReason.MISSING_TEXT_CONSENT &&
+                            CostPolicyGate.evaluate(
+                                c.copy(consent = c.consent.copy(allowText = true)),
+                                gateCtx.copy(strictFreeEnabled = true, isAutoMode = isAuto)
+                            ) is GateDecision.Allow
+                    }?.first
+                    if (missingContextCandidate != null) {
+                        _uiState.update {
+                            it.copy(
+                                isStreaming = false,
+                                turnState = TurnState.WAITING_FOR_CONSENT,
+                                pendingConsent = PendingConsentPrompt(
+                                    candidate = missingContextCandidate,
+                                    isPaidConfirmation = false,
+                                    isImageConsent = false,
+                                    isContextConsent = true,
+                                    userText = text,
+                                    attachments = attachments,
+                                    parentId = parentId
+                                )
+                            )
+                        }
+                        return@launch
+                    }
+                    if (missingTextCandidate != null) {
+                        _uiState.update {
+                            it.copy(
+                                isStreaming = false,
+                                turnState = TurnState.WAITING_FOR_CONSENT,
+                                pendingConsent = PendingConsentPrompt(
+                                    candidate = missingTextCandidate,
+                                    isPaidConfirmation = false,
+                                    isImageConsent = false,
+                                    isTextConsent = true,
+                                    userText = text,
+                                    attachments = attachments,
+                                    parentId = parentId
+                                )
+                            )
+                        }
+                        return@launch
+                    }
+
+                    val detailedNotice = when {
+                        allCandidates.isEmpty() ->
+                            "No models synced yet. Add an API key or tap Refresh in Models."
+                        denials.any { it.second.reason == DenyReason.COOLDOWN_ACTIVE } &&
+                            denials.all { it.second.reason == DenyReason.COOLDOWN_ACTIVE || it.second.reason == DenyReason.PAID_BLOCKED_STRICT_FREE || it.second.reason == DenyReason.UNKNOWN_COST_BLOCKED || it.second.reason == DenyReason.PAID_EXTRAS_RISK } ->
+                            denials.first { it.second.reason == DenyReason.COOLDOWN_ACTIVE }.second.detail
+                        denials.any { it.second.reason == DenyReason.STALE_OR_MISSING_EVIDENCE } ->
+                            "Pricing check expired (>24h). Open Models and tap Refresh."
+                        denials.any { it.second.reason == DenyReason.NOT_ALLOWED_IN_AUTO } ->
+                            "Enabled provider is turned OFF for Smart Auto. Enable 'Allow in Auto' in API keys or pick a model manually."
+                        denials.any { it.second.reason == DenyReason.LIMITED_FREE_WITHOUT_HARD_STOP } ->
+                            "Available models are limited-free without verified hard stop. Confirm free tier in Models or add OpenRouter."
+                        attachments.isNotEmpty() ->
+                            "No vision-capable free model available. Check API keys, image consent, or vision support."
+                        else ->
+                            "No free model available. Check API keys, pricing evidence, and provider consent."
+                    }
+
                     _uiState.update {
                         it.copy(
                             isStreaming = false,
                             turnState = TurnState.BLOCKED,
-                            statusNotice = if (attachments.isNotEmpty()) {
-                                "No vision-capable free model available. Check API keys, consent, or image support."
-                            } else {
-                                "No free model available. Check API keys, pricing evidence, and provider consent."
-                            }
+                            statusNotice = detailedNotice
                         )
                     }
                     return@launch
@@ -1066,6 +1150,40 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
                             candidate = candidate,
                             isPaidConfirmation = false,
                             isImageConsent = true,
+                            userText = text,
+                            attachments = attachments,
+                            parentId = parentId
+                        )
+                    )
+                }
+            }
+            DenyReason.MISSING_CONTEXT_CONSENT -> {
+                _uiState.update {
+                    it.copy(
+                        isStreaming = false,
+                        turnState = TurnState.WAITING_FOR_CONSENT,
+                        pendingConsent = PendingConsentPrompt(
+                            candidate = candidate,
+                            isPaidConfirmation = false,
+                            isImageConsent = false,
+                            isContextConsent = true,
+                            userText = text,
+                            attachments = attachments,
+                            parentId = parentId
+                        )
+                    )
+                }
+            }
+            DenyReason.MISSING_TEXT_CONSENT -> {
+                _uiState.update {
+                    it.copy(
+                        isStreaming = false,
+                        turnState = TurnState.WAITING_FOR_CONSENT,
+                        pendingConsent = PendingConsentPrompt(
+                            candidate = candidate,
+                            isPaidConfirmation = false,
+                            isImageConsent = false,
+                            isTextConsent = true,
                             userText = text,
                             attachments = attachments,
                             parentId = parentId

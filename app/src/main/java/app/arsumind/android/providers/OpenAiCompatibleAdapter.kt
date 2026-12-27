@@ -6,6 +6,7 @@ import app.arsumind.android.core.network.SseParser
 import app.arsumind.android.core.security.HostValidator
 import app.arsumind.android.core.security.HostValidationResult
 import app.arsumind.android.domain.ApiErrorKind
+import app.arsumind.android.domain.ChatTurnMessage
 import app.arsumind.android.domain.Constants
 import app.arsumind.android.domain.CostEvidence
 import app.arsumind.android.domain.CostStatus
@@ -638,8 +639,24 @@ class OpenAiCompatibleAdapter(
         put("stream", true)
         put("max_tokens", request.maxOutputTokens)
         put("temperature", request.temperature)
+
+        val normalized = mutableListOf<ChatTurnMessage>()
+        request.messages.forEach { msg ->
+            if (msg.role != MessageRole.SYSTEM && msg.content.isBlank() && msg.attachments.isEmpty()) {
+                return@forEach
+            }
+            val last = normalized.lastOrNull()
+            if (last != null && last.role == msg.role && msg.role != MessageRole.SYSTEM &&
+                last.attachments.isEmpty() && msg.attachments.isEmpty()
+            ) {
+                normalized[normalized.lastIndex] = last.copy(content = "${last.content}\n\n${msg.content}")
+            } else {
+                normalized.add(msg)
+            }
+        }
+
         put("messages", buildJsonArray {
-            request.messages.forEach { msg ->
+            normalized.forEach { msg ->
                 add(buildJsonObject {
                     put("role", when (msg.role) {
                         MessageRole.SYSTEM -> "system"

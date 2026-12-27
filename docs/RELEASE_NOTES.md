@@ -1,19 +1,52 @@
-# ARSU Mind — Release Notes (`v1.0.3`, `versionCode 103`)
+# ARSU Mind — Release Notes (`v1.0.4`, `versionCode 104`)
 
 Build date: 2026-12-27
 
 ## Download
-- **Signed Release APK (`24.3 MB`, R8 minified, universal ABIs)**: [ARSU-Mind-1.0.3-103.apk](https://github.com/Arslan09777/Arsu-Mind/raw/refs/heads/releases/ARSU-Mind-1.0.3-103.apk)
-- **SHA-256 Checksum File**: [ARSU-Mind-1.0.3-103.apk.sha256](https://github.com/Arslan09777/Arsu-Mind/raw/refs/heads/releases/ARSU-Mind-1.0.3-103.apk.sha256)
+- **Signed Release APK (`24.3 MB`, R8 minified, universal ABIs)**: [ARSU-Mind-1.0.4-104.apk](https://github.com/Arslan09777/Arsu-Mind/raw/refs/heads/releases/ARSU-Mind-1.0.4-104.apk)
+- **SHA-256 Checksum File**: [ARSU-Mind-1.0.4-104.apk.sha256](https://github.com/Arslan09777/Arsu-Mind/raw/refs/heads/releases/ARSU-Mind-1.0.4-104.apk.sha256)
 
 ## Artifact & Signing Details
 - **Package ID**: `app.arsumind.android` (`minSdk 29`, `targetSdk 35`, `compileSdk 35`)
-- **Version**: `1.0.3` (`versionCode 103`) — in-place upgrade over `v1.0.2` (`102`) / `v1.0.1` (`101`) / `v1.0.0` (`100`)
-- **APK Size**: `24,279,331` bytes
-- **APK SHA-256**: `b46825ac5a4ca943c9faf0959dfbb818f8e700e71d2ec1809121d612ad6bed54`
+- **Version**: `1.0.4` (`versionCode 104`) — in-place upgrade over `v1.0.3` / `v1.0.2` / `v1.0.1` / `v1.0.0`
+- **APK Size**: `24,312,099` bytes
+- **APK SHA-256**: `2d7391f876795db1d3733bf9a95b33924750a43c354d7ac1b760042ae2f0fdec`
 - **Signing Scheme**: APK Signature Scheme v3 (`apksigner verify` PASS, RSA 4096-bit)
-- **Certificate SHA-256**: `8107f93dba92277389483603476435c1c597bf705f2af2633fd5e97ca2c18705` (same identity as `v1.0.0`–`v1.0.2`)
+- **Certificate SHA-256**: `8107f93dba92277389483603476435c1c597bf705f2af2633fd5e97ca2c18705` (same identity as `v1.0.0`–`v1.0.3`)
 - **Database Schema**: `version = 2` (unchanged; zero data reset or destructive migration)
+
+## Critical Fixes & Features in `v1.0.4`
+- **Fixed: Follow-up message #2 failed with `"No free model available. Check API keys, pricing evidence, and provider consent."`**:
+  - **Root cause**: On turn #1 (`historyMessages.isEmpty()`), `includesContextHistory` was `false`, so OpenRouter replied normally (`liquid/lfm-3-1.7b:free · Verified free · 5.2 s`). On turn #2 (`historyMessages.isNotEmpty()`), `CostPolicyGate.evaluate()` blocked every candidate with `MISSING_CONTEXT_CONSENT` because `allowContext = false` on the provider, and `ChatViewModel` surfaced a generic error instead of requesting consent or explaining the exact reason.
+  - **Fix**:
+    - Added **1-tap Context / Text Consent dialog** directly in Chat (`Allow & send` / `Allow karke bhejo`) in both Smart Auto and Manual modes — persists consent to SQLCipher and immediately sends the follow-up message.
+    - Diagnoses and displays the exact `CostPolicyGate` denial reason when no route is eligible (rate-limit cooldown countdown, expired >24h pricing evidence, Smart Auto OFF, limited-free without hard stop, missing vision support).
+- **Multi-turn compatibility across all providers (`OpenRouter`, `Gemini`, `Groq`, `NVIDIA NIM`, `DeepSeek`, `Custom HTTPS`)**:
+  - Filters blank/failed assistant messages out of `historyMessages`.
+  - Normalizes consecutive same-role text messages in both `OpenAiCompatibleAdapter` and `GeminiAdapter` (and drops leading `model` turns in Gemini) to avoid HTTP 400 errors on strict chat templates.
+  - Keeps sticky `currentRouteKey` continuity across continuous Smart Auto turns.
+- **Real On-Device PDF & Excel (`.csv`) Export**:
+  - Added `DocumentExporter` (`android.graphics.pdf.PdfDocument` multi-page A4 PDF + RFC-4180 Excel-compatible `.csv` with UTF-8 BOM for Hindi/Hinglish/₹ characters) shared cleanly via `FileProvider` on `Dispatchers.IO`.
+  - Available in every AI message overflow menu (`⋮`), plus automatic quick **Export Excel (.csv)** / **Export PDF** pills whenever an AI reply contains a Markdown table.
+- **1-Tap Search UI**:
+  - Added Search icon button directly in `ChatScreen` top bar opening full-text title & message search (`HistorySearchScreen`).
+
+## Verification
+- `:app:testDebugUnitTest` — **43/43 PASS** (including 5 new `MultiTurnAndExportTest` tests)
+- `:app:testReleaseUnitTest` — **43/43 PASS**
+- `:app:lintRelease` — **PASS (0 errors)**
+- `apksigner verify --verbose --print-certs` — **PASS** (v3, RSA 4096-bit, matching cert SHA-256)
+- **64-bit 16 KB ELF alignment** — **PASS** (`16384` bytes across all 6 `.so` libs)
+
+## Known Limitations
+- Live web search is intentionally NOT faked (Strict Free Mode continues blocking OpenRouter's paid `web_search` extra to prevent charges).
+- `OPENROUTER_TEST_API_KEY` is unset and no emulator/device is attached in this VM; multi-provider live testing (Gemini/Groq/NVIDIA/DeepSeek) and on-device PDF/CSV share sheet verification remain for owner device testing.
+
+---
+
+# Previous Release (`v1.0.3`, `versionCode 103`)
+- **APK**: [ARSU-Mind-1.0.3-103.apk](https://github.com/Arslan09777/Arsu-Mind/raw/refs/heads/releases/ARSU-Mind-1.0.3-103.apk)
+- **APK SHA-256**: `b46825ac5a4ca943c9faf0959dfbb818f8e700e71d2ec1809121d612ad6bed54`
 
 ## Critical Bug Fix in `v1.0.3`
 - **Fixed: `NetworkOnMainThreadException` when sending chat messages (`openrouter/free`, Gemini, Groq, NVIDIA NIM, DeepSeek, Custom HTTPS)**:

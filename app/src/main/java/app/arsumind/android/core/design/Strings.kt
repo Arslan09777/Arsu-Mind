@@ -207,6 +207,13 @@ data class AppStrings(
     val testStatusAuthUnverified get() = get("test_status_auth_unverified")
     val emptyResponseError get() = get("empty_response_error")
     val selectProviderLabel get() = get("select_provider_label")
+    val exportPdf get() = get("export_pdf")
+    val exportExcelCsv get() = get("export_excel_csv")
+    val allowContextTitle get() = get("allow_context_title")
+    val allowContextBody get() = get("allow_context_body")
+    val allowTextTitle get() = get("allow_text_title")
+    val allowTextBody get() = get("allow_text_body")
+    val allowAndSend get() = get("allow_and_send")
 
     // Usage Screen
     val rangeToday get() = get("range_today")
@@ -472,6 +479,13 @@ val EnglishStringsMap: Map<String, String> = mapOf(
     "test_status_auth_unverified" to "Authentication Unverified",
     "empty_response_error" to "Provider returned an empty response.",
     "select_provider_label" to "Provider",
+    "export_pdf" to "Export PDF",
+    "export_excel_csv" to "Export Excel (.csv)",
+    "allow_context_title" to "Allow chat history for follow-ups?",
+    "allow_context_body" to "To reply continuously with context, this provider needs permission to receive earlier messages in this chat.",
+    "allow_text_title" to "Allow sending text?",
+    "allow_text_body" to "Enable text sending permission for this provider so ARSU Mind can send your message.",
+    "allow_and_send" to "Allow & send",
 
     "range_today" to "Today",
     "range_7_days" to "7 days",
@@ -726,6 +740,13 @@ val HinglishStringsMap: Map<String, String> = mapOf(
     "test_status_auth_unverified" to "Auth verify nahi hui",
     "empty_response_error" to "Provider ne khaali jawab bheja.",
     "select_provider_label" to "Provider",
+    "export_pdf" to "PDF export karo",
+    "export_excel_csv" to "Excel (.csv) export karo",
+    "allow_context_title" to "Follow-up chat history allow karein?",
+    "allow_context_body" to "Continuous chat ke liye is provider ko purane messages padhne ki permission chahiye.",
+    "allow_text_title" to "Text bhejne ki permission dein?",
+    "allow_text_body" to "Message bhejne ke liye is provider par text sending allow karein.",
+    "allow_and_send" to "Allow karke bhejo",
 
     "range_today" to "Aaj",
     "range_7_days" to "7 din",
