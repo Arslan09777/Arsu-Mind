@@ -2,11 +2,13 @@ package app.arsumind.android.app
 
 import android.app.Application
 import android.content.Context
+import android.os.StrictMode
 import androidx.work.CoroutineWorker
 import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
+import app.arsumind.android.BuildConfig
 import app.arsumind.android.domain.Constants
 import coil.ImageLoader
 import coil.ImageLoaderFactory
@@ -18,6 +20,15 @@ class ArsuMindApplication : Application(), ImageLoaderFactory {
 
     override fun onCreate() {
         super.onCreate()
+        if (BuildConfig.DEBUG) {
+            StrictMode.setThreadPolicy(
+                StrictMode.ThreadPolicy.Builder()
+                    .detectNetwork()
+                    .penaltyLog()
+                    .penaltyDeathOnNetwork()
+                    .build()
+            )
+        }
         container = AppContainer(this)
         scheduleMaintenance()
     }

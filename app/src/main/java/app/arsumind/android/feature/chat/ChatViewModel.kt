@@ -31,8 +31,11 @@ import app.arsumind.android.domain.SmartAutoRouter
 import app.arsumind.android.domain.StreamEvent
 import app.arsumind.android.domain.TurnState
 import app.arsumind.android.domain.UsageSource
+import app.arsumind.android.core.network.ErrorNormalizer
 import app.arsumind.android.providers.AdapterConfig
 import app.arsumind.android.providers.StreamChatRequest
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -42,6 +45,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.UUID
 
 data class PendingConsentPrompt(
@@ -234,7 +238,9 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
     private fun clearTempState() {
         tempMessages.clear()
         tempAttachments.clear()
-        container.attachmentStore.clearTempAttachments()
+        container.scope.launch(Dispatchers.IO) {
+            container.attachmentStore.clearTempAttachments()
+        }
     }
 
     fun startOfflineDemoChat() {
@@ -318,7 +324,9 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
     fun attachImage(uri: Uri) {
         val isTemp = _uiState.value.isTemporary || _uiState.value.isOfflineDemo
         viewModelScope.launch {
-            val res = container.attachmentStore.importAndEncryptImage(uri, temporary = isTemp)
+            val res = withContext(Dispatchers.IO) {
+                container.attachmentStore.importAndEncryptImage(uri, temporary = isTemp)
+            }
             res.onSuccess { att ->
                 _uiState.update { it.copy(pendingAttachments = it.pendingAttachments + att) }
             }.onFailure { err ->
@@ -333,8 +341,10 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
 
     fun removePendingAttachment(id: String) {
         val target = _uiState.value.pendingAttachments.firstOrNull { it.id == id } ?: return
-        container.attachmentStore.deleteRef(target.privateRef)
         _uiState.update { it.copy(pendingAttachments = it.pendingAttachments.filterNot { a -> a.id == id }) }
+        viewModelScope.launch(Dispatchers.IO) {
+            container.attachmentStore.deleteRef(target.privateRef)
+        }
     }
 
     fun sendCurrentDraft(language: AppLanguage, paidConfirmedOnce: Boolean = false) {
@@ -376,6 +386,7 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
     }
 
     fun retryMessage(assistantMessage: MessageEntity, language: AppLanguage) {
+        if (_uiState.value.isStreaming) return
         val msgs = _uiState.value.messages
         val idx = msgs.indexOfFirst { it.id == assistantMessage.id }
         val userMsg = if (idx > 0) msgs.subList(0, idx).lastOrNull { it.role == MessageRole.USER.name } else null
@@ -386,10 +397,13 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
         sendMessageInternal(
             text = userMsg.content,
             attachments = atts,
-            parentId = userMsg.id,
+            parentId = userMsg.parentId,
             language = language,
             paidConfirmedOnce = false,
-            clearComposer = false
+            clearComposer = false,
+            reuseUserMessageId = userMsg.id,
+            replaceAssistantMessageId = assistantMessage.id,
+            replaceAssistantCreatedAtMillis = assistantMessage.createdAtMillis
         )
     }
 
@@ -525,7 +539,10 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
         parentId: String?,
         language: AppLanguage,
         paidConfirmedOnce: Boolean,
-        clearComposer: Boolean
+        clearComposer: Boolean,
+        reuseUserMessageId: String? = null,
+        replaceAssistantMessageId: String? = null,
+        replaceAssistantCreatedAtMillis: Long? = null
     ) {
         stoppedByUser = false
         val turnId = UUID.randomUUID().toString()
@@ -533,408 +550,502 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
 
         activeStreamJob?.cancel()
         activeStreamJob = viewModelScope.launch {
-            _uiState.update {
-                it.copy(
-                    turnState = TurnState.CHECKING,
-                    statusNotice = null,
-                    isStreaming = true
-                )
-            }
-
+            var chatId: String? = null
+            var assistantMsg: MessageEntity? = null
             val state = _uiState.value
-            val isAuto = state.pinnedCandidate == null && !state.isOfflineDemo
-            val strictFree = container.strictFreeEnabled.value
-            val now = System.currentTimeMillis()
-            val allCandidates = if (state.isOfflineDemo) {
-                listOfNotNull(state.pinnedCandidate)
-            } else {
-                repo?.getRouteCandidatesSnapshot().orEmpty()
-            }
+            val ephemeral = state.isTemporary || state.isOfflineDemo
+            try {
+                _uiState.update {
+                    it.copy(
+                        turnState = TurnState.CHECKING,
+                        statusNotice = null,
+                        isStreaming = true
+                    )
+                }
 
-            val historyMessages = state.messages.filter {
-                it.role == MessageRole.USER.name || it.role == MessageRole.ASSISTANT.name
-            }
-            val gateCtx = GateRequestContext(
-                strictFreeEnabled = strictFree,
-                isAutoMode = isAuto,
-                includesContextHistory = historyMessages.isNotEmpty(),
-                hasAttachments = attachments.isNotEmpty(),
-                paidConfirmedByUserOnce = paidConfirmedOnce,
-                nowMillis = now
-            )
-
-            // Resolve candidate route(s) via CostPolicyGate + SmartAutoRouter BEFORE touching DB or secrets!
-            val rankedRoutes: List<Pair<RouteCandidate, String>> = if (state.isOfflineDemo && state.pinnedCandidate != null) {
-                listOf(state.pinnedCandidate to "Offline demo")
-            } else if (isAuto) {
-                val estPromptTokens = ContextBudgeter.estimateTokens(text) + attachments.sumOf { it.estimatedTokens }
-                SmartAutoRouter.rank(
-                    candidates = allCandidates,
-                    prompt = text,
-                    hasImages = attachments.isNotEmpty(),
-                    estimatedPromptTokens = estPromptTokens,
-                    currentRouteKey = null,
-                    gateContext = gateCtx
-                ).map { it.candidate to it.reason }
-            } else {
-                val pinned = state.pinnedCandidate
-                if (pinned == null) {
-                    emptyList()
+                val isAuto = state.pinnedCandidate == null && !state.isOfflineDemo
+                val strictFree = container.strictFreeEnabled.value
+                val now = System.currentTimeMillis()
+                val allCandidates = if (state.isOfflineDemo) {
+                    listOfNotNull(state.pinnedCandidate)
                 } else {
-                    val fresh = allCandidates.firstOrNull {
-                        it.providerId == pinned.providerId &&
-                            it.credentialId == pinned.credentialId &&
-                            it.modelId == pinned.modelId
-                    } ?: pinned
-                    when (val decision = CostPolicyGate.evaluate(fresh, gateCtx)) {
-                        is GateDecision.Allow -> listOf(fresh to "Pinned model")
-                        is GateDecision.Deny -> {
-                            handleGateDenied(decision, fresh, text, attachments, parentId)
-                            return@launch
+                    repo?.getRouteCandidatesSnapshot().orEmpty()
+                }
+
+                val excludedIds = setOfNotNull(reuseUserMessageId, replaceAssistantMessageId)
+                val historyMessages = state.messages.filter {
+                    it.id !in excludedIds &&
+                        (it.role == MessageRole.USER.name || it.role == MessageRole.ASSISTANT.name)
+                }
+                val gateCtx = GateRequestContext(
+                    strictFreeEnabled = strictFree,
+                    isAutoMode = isAuto,
+                    includesContextHistory = historyMessages.isNotEmpty(),
+                    hasAttachments = attachments.isNotEmpty(),
+                    paidConfirmedByUserOnce = paidConfirmedOnce,
+                    nowMillis = now
+                )
+
+                // Resolve candidate route(s) via CostPolicyGate + SmartAutoRouter BEFORE touching DB or secrets!
+                val rankedRoutes: List<Pair<RouteCandidate, String>> = if (state.isOfflineDemo && state.pinnedCandidate != null) {
+                    listOf(state.pinnedCandidate to "Offline demo")
+                } else if (isAuto) {
+                    val estPromptTokens = ContextBudgeter.estimateTokens(text) + attachments.sumOf { it.estimatedTokens }
+                    SmartAutoRouter.rank(
+                        candidates = allCandidates,
+                        prompt = text,
+                        hasImages = attachments.isNotEmpty(),
+                        estimatedPromptTokens = estPromptTokens,
+                        currentRouteKey = null,
+                        gateContext = gateCtx
+                    ).map { it.candidate to it.reason }
+                } else {
+                    val pinned = state.pinnedCandidate
+                    if (pinned == null) {
+                        emptyList()
+                    } else {
+                        val fresh = allCandidates.firstOrNull {
+                            it.providerId == pinned.providerId &&
+                                it.credentialId == pinned.credentialId &&
+                                it.modelId == pinned.modelId
+                        } ?: pinned
+                        when (val decision = CostPolicyGate.evaluate(fresh, gateCtx)) {
+                            is GateDecision.Allow -> listOf(fresh to "Pinned model")
+                            is GateDecision.Deny -> {
+                                handleGateDenied(decision, fresh, text, attachments, parentId)
+                                return@launch
+                            }
                         }
                     }
                 }
-            }
 
-            if (rankedRoutes.isEmpty()) {
-                _uiState.update {
-                    it.copy(
-                        isStreaming = false,
-                        turnState = TurnState.BLOCKED,
-                        statusNotice = if (attachments.isNotEmpty()) {
-                            "No vision-capable free model available. Check API keys, consent, or image support."
-                        } else {
-                            "No free model available. Check API keys, pricing evidence, and provider consent."
+                if (rankedRoutes.isEmpty()) {
+                    _uiState.update {
+                        it.copy(
+                            isStreaming = false,
+                            turnState = TurnState.BLOCKED,
+                            statusNotice = if (attachments.isNotEmpty()) {
+                                "No vision-capable free model available. Check API keys, consent, or image support."
+                            } else {
+                                "No free model available. Check API keys, pricing evidence, and provider consent."
+                            }
+                        )
+                    }
+                    return@launch
+                }
+
+                // Ensure chat record exists for persistent chats
+                val resolvedChatId = ensureChatId(text, state)
+                chatId = resolvedChatId
+                val userMsgId = reuseUserMessageId ?: UUID.randomUUID().toString()
+                if (reuseUserMessageId == null) {
+                    val userMsgEntity = MessageEntity(
+                        id = userMsgId,
+                        chatId = resolvedChatId,
+                        parentId = parentId,
+                        role = MessageRole.USER.name,
+                        content = text,
+                        state = TurnState.COMPLETE.name,
+                        createdAtMillis = now
+                    )
+                    saveMessage(resolvedChatId, userMsgEntity, ephemeral)
+                    if (attachments.isNotEmpty()) {
+                        val attEntities = attachments.map {
+                            AttachmentEntity(
+                                id = it.id,
+                                messageId = userMsgId,
+                                privateRef = it.privateRef,
+                                mimeType = it.mimeType,
+                                sizeBytes = it.sizeBytes,
+                                width = it.width,
+                                height = it.height,
+                                consentScope = rankedRoutes.first().first.providerId
+                            )
                         }
+                        saveAttachments(userMsgId, attEntities, ephemeral)
+                    }
+                }
+
+                if (clearComposer) {
+                    _uiState.update { it.copy(draft = "", pendingAttachments = emptyList()) }
+                }
+
+                val assistantMsgId = replaceAssistantMessageId ?: UUID.randomUUID().toString()
+                var currentAssistantMsg = MessageEntity(
+                    id = assistantMsgId,
+                    chatId = resolvedChatId,
+                    parentId = userMsgId,
+                    role = MessageRole.ASSISTANT.name,
+                    content = "",
+                    state = TurnState.CONNECTING.name,
+                    errorSummary = null,
+                    createdAtMillis = replaceAssistantCreatedAtMillis ?: (now + 1)
+                )
+                assistantMsg = currentAssistantMsg
+                saveMessage(resolvedChatId, currentAssistantMsg, ephemeral)
+
+                val historyTurns = historyMessages.map {
+                    ChatTurnMessage(
+                        role = runCatching { MessageRole.valueOf(it.role) }.getOrDefault(MessageRole.USER),
+                        content = it.content
                     )
                 }
-                return@launch
-            }
+                val currentTurn = ChatTurnMessage(MessageRole.USER, text, attachments)
 
-            // Ensure chat record exists for persistent chats
-            val chatId = ensureChatId(text, state)
-            val userMsgId = UUID.randomUUID().toString()
-            val userMsgEntity = MessageEntity(
-                id = userMsgId,
-                chatId = chatId,
-                parentId = parentId,
-                role = MessageRole.USER.name,
-                content = text,
-                state = TurnState.COMPLETE.name,
-                createdAtMillis = now
-            )
-            saveMessage(chatId, userMsgEntity, state.isTemporary || state.isOfflineDemo)
-            if (attachments.isNotEmpty()) {
-                val attEntities = attachments.map {
-                    AttachmentEntity(
-                        id = it.id,
-                        messageId = userMsgId,
-                        privateRef = it.privateRef,
-                        mimeType = it.mimeType,
-                        sizeBytes = it.sizeBytes,
-                        width = it.width,
-                        height = it.height,
-                        consentScope = rankedRoutes.first().first.providerId
+                val visited = mutableSetOf<String>()
+                var attemptCount = 0
+                var succeeded = false
+                var lastError: app.arsumind.android.domain.NormalizedApiError? = null
+                var lastErrorMsg: String? = null
+
+                for ((candidate, reason) in rankedRoutes) {
+                    if (stoppedByUser || attemptCount >= Constants.MAX_ATTEMPTS_PER_TURN) break
+                    val routeKey = SmartAutoRouter.routeKey(candidate)
+                    if (routeKey in visited) continue
+                    visited.add(routeKey)
+                    attemptCount++
+
+                    // Re-verify gate IMMEDIATELY before attaching secret!
+                    val recheck = CostPolicyGate.evaluate(
+                        candidate,
+                        gateCtx.copy(nowMillis = System.currentTimeMillis())
                     )
-                }
-                saveAttachments(userMsgId, attEntities, state.isTemporary || state.isOfflineDemo)
-            }
-
-            if (clearComposer) {
-                _uiState.update { it.copy(draft = "", pendingAttachments = emptyList()) }
-            }
-
-            val assistantMsgId = UUID.randomUUID().toString()
-            var assistantMsg = MessageEntity(
-                id = assistantMsgId,
-                chatId = chatId,
-                parentId = userMsgId,
-                role = MessageRole.ASSISTANT.name,
-                content = "",
-                state = TurnState.CONNECTING.name,
-                createdAtMillis = now + 1
-            )
-            saveMessage(chatId, assistantMsg, state.isTemporary || state.isOfflineDemo)
-
-            val historyTurns = historyMessages.map {
-                ChatTurnMessage(
-                    role = runCatching { MessageRole.valueOf(it.role) }.getOrDefault(MessageRole.USER),
-                    content = it.content
-                )
-            }
-            val currentTurn = ChatTurnMessage(MessageRole.USER, text, attachments)
-
-            val visited = mutableSetOf<String>()
-            var attemptCount = 0
-            var succeeded = false
-            var lastErrorMsg: String? = null
-
-            for ((candidate, reason) in rankedRoutes) {
-                if (stoppedByUser || attemptCount >= Constants.MAX_ATTEMPTS_PER_TURN) break
-                val routeKey = SmartAutoRouter.routeKey(candidate)
-                if (routeKey in visited) continue
-                visited.add(routeKey)
-                attemptCount++
-
-                // Re-verify gate IMMEDIATELY before attaching secret!
-                val recheck = CostPolicyGate.evaluate(
-                    candidate,
-                    gateCtx.copy(nowMillis = System.currentTimeMillis())
-                )
-                if (recheck is GateDecision.Deny) {
-                    lastErrorMsg = recheck.detail
-                    continue
-                }
-                val approvedStatus = (recheck as GateDecision.Allow).status
-
-                val apiKey = if (candidate.providerType.isFake) {
-                    ""
-                } else {
-                    val key = container.vault.readSecret(candidate.vaultRef)
-                    if (key == null) {
-                        lastErrorMsg = "API key unavailable for ${candidate.providerName}."
+                    if (recheck is GateDecision.Deny) {
+                        lastError = app.arsumind.android.domain.NormalizedApiError(
+                            kind = ApiErrorKind.POLICY_BLOCKED,
+                            safeMessage = recheck.detail
+                        )
+                        lastErrorMsg = recheck.detail
                         continue
                     }
-                    key
-                }
+                    val approvedStatus = (recheck as GateDecision.Allow).status
 
-                val budgeted = ContextBudgeter.fit(
-                    systemPrompt = language.replyInstruction,
-                    historyTurns = historyTurns,
-                    currentUserTurn = currentTurn,
-                    modelContextLimit = candidate.contextLimit,
-                    includeHistory = candidate.consent.allowContext || candidate.providerType.isFake
-                )
+                    val apiKey = if (candidate.providerType.isFake) {
+                        ""
+                    } else {
+                        val key = withContext(Dispatchers.IO) {
+                            container.vault.readSecret(candidate.vaultRef)
+                        }
+                        if (key == null) {
+                            lastErrorMsg = "API key unavailable for ${candidate.providerName}."
+                            continue
+                        }
+                        key
+                    }
 
-                val attemptId = UUID.randomUUID().toString()
-                currentAttemptId = attemptId
-                val adapter = container.providerRegistry.adapterFor(candidate.providerType)
-                val switchLabel = if (attemptCount > 1) {
-                    "Switched to ${candidate.modelDisplayName} · $reason"
-                } else null
-
-                assistantMsg = assistantMsg.copy(
-                    state = TurnState.CONNECTING.name,
-                    providerId = candidate.providerId,
-                    providerName = candidate.providerName,
-                    modelId = candidate.modelId,
-                    costStatus = approvedStatus.name,
-                    switchReason = switchLabel,
-                    omittedContextCount = budgeted.omittedMessageCount
-                )
-                saveMessage(chatId, assistantMsg, state.isTemporary || state.isOfflineDemo)
-                _uiState.update {
-                    it.copy(
-                        activeProviderLabel = candidate.providerName,
-                        activeModelLabel = candidate.modelDisplayName,
-                        turnState = TurnState.CONNECTING,
-                        lastOmittedContextCount = budgeted.omittedMessageCount
+                    val budgeted = ContextBudgeter.fit(
+                        systemPrompt = language.replyInstruction,
+                        historyTurns = historyTurns,
+                        currentUserTurn = currentTurn,
+                        modelContextLimit = candidate.contextLimit,
+                        includeHistory = candidate.consent.allowContext || candidate.providerType.isFake
                     )
-                }
 
-                val buffer = StringBuilder()
-                var lastFlushMs = 0L
-                var hasEmittedOutput = false
-                var attemptFailed: app.arsumind.android.domain.NormalizedApiError? = null
-                var finalLatency: Long? = null
-                var finalFirstToken: Long? = null
-                var usagePrompt: Int? = null
-                var usageComp: Int? = null
-                var usageTotal: Int? = null
-                var usageCost: Double? = null
-                var usageSource = UsageSource.UNKNOWN
+                    val attemptId = UUID.randomUUID().toString()
+                    currentAttemptId = attemptId
+                    val adapter = container.providerRegistry.adapterFor(candidate.providerType)
+                    val switchLabel = if (attemptCount > 1) {
+                        "Switched to ${candidate.modelDisplayName} · $reason"
+                    } else null
 
-                adapter.streamChat(
-                    StreamChatRequest(
-                        turnId = turnId,
-                        attemptId = attemptId,
-                        config = AdapterConfig(
-                            providerId = candidate.providerId,
-                            providerType = candidate.providerType,
-                            baseUrl = candidate.baseUrl,
-                            customHeaders = candidate.customHeaders,
-                            quotaGroup = candidate.quotaGroup
-                        ),
-                        apiKey = apiKey,
+                    currentAssistantMsg = currentAssistantMsg.copy(
+                        state = TurnState.CONNECTING.name,
+                        providerId = candidate.providerId,
+                        providerName = candidate.providerName,
                         modelId = candidate.modelId,
-                        messages = budgeted.messagesToSend,
-                        loadAttachmentBytes = { att -> container.attachmentStore.readDecryptedBytes(att.privateRef) }
+                        costStatus = approvedStatus.name,
+                        switchReason = switchLabel,
+                        errorSummary = null,
+                        omittedContextCount = budgeted.omittedMessageCount
                     )
-                ).collect { evt ->
-                    if (stoppedByUser) return@collect
-                    when (evt) {
-                        is StreamEvent.Start -> {
-                            _uiState.update { it.copy(turnState = TurnState.STREAMING) }
-                        }
-                        is StreamEvent.Delta -> {
-                            hasEmittedOutput = true
-                            buffer.append(evt.text)
-                            val t = System.currentTimeMillis()
-                            if (t - lastFlushMs >= 90L) {
-                                lastFlushMs = t
-                                assistantMsg = assistantMsg.copy(
-                                    content = buffer.toString(),
-                                    state = TurnState.STREAMING.name
-                                )
-                                saveMessage(chatId, assistantMsg, state.isTemporary || state.isOfflineDemo)
+                    assistantMsg = currentAssistantMsg
+                    saveMessage(resolvedChatId, currentAssistantMsg, ephemeral)
+                    _uiState.update {
+                        it.copy(
+                            activeProviderLabel = candidate.providerName,
+                            activeModelLabel = candidate.modelDisplayName,
+                            turnState = TurnState.CONNECTING,
+                            lastOmittedContextCount = budgeted.omittedMessageCount
+                        )
+                    }
+
+                    val buffer = StringBuilder()
+                    var lastFlushMs = 0L
+                    var hasEmittedOutput = false
+                    var attemptFailed: app.arsumind.android.domain.NormalizedApiError? = null
+                    var finalLatency: Long? = null
+                    var finalFirstToken: Long? = null
+                    var usagePrompt: Int? = null
+                    var usageComp: Int? = null
+                    var usageTotal: Int? = null
+                    var usageCost: Double? = null
+                    var usageSource = UsageSource.UNKNOWN
+
+                    adapter.streamChat(
+                        StreamChatRequest(
+                            turnId = turnId,
+                            attemptId = attemptId,
+                            config = AdapterConfig(
+                                providerId = candidate.providerId,
+                                providerType = candidate.providerType,
+                                baseUrl = candidate.baseUrl,
+                                customHeaders = candidate.customHeaders,
+                                quotaGroup = candidate.quotaGroup
+                            ),
+                            apiKey = apiKey,
+                            modelId = candidate.modelId,
+                            messages = budgeted.messagesToSend,
+                            loadAttachmentBytes = { att -> container.attachmentStore.readDecryptedBytes(att.privateRef) }
+                        )
+                    ).collect { evt ->
+                        if (stoppedByUser) return@collect
+                        when (evt) {
+                            is StreamEvent.Start -> {
+                                _uiState.update { it.copy(turnState = TurnState.STREAMING) }
                             }
-                        }
-                        is StreamEvent.Usage -> {
-                            if (evt.usage.source != UsageSource.UNKNOWN) {
-                                usagePrompt = evt.usage.promptTokens
-                                usageComp = evt.usage.completionTokens
-                                usageTotal = evt.usage.totalTokens
-                                usageCost = evt.usage.estimatedCostUsd
-                                usageSource = evt.usage.source
-                            }
-                            evt.rateLimit?.let { rl ->
-                                repo?.db?.rateLimitDao()?.upsert(
-                                    RateLimitEntity(
-                                        quotaGroup = rl.quotaGroup,
-                                        remainingRequests = rl.remainingRequests,
-                                        remainingTokens = rl.remainingTokens,
-                                        resetAtMillis = rl.resetAtMillis,
-                                        cooldownUntilMillis = null,
-                                        updatedAtMillis = System.currentTimeMillis()
+                            is StreamEvent.Delta -> {
+                                hasEmittedOutput = true
+                                buffer.append(evt.text)
+                                val t = System.currentTimeMillis()
+                                if (t - lastFlushMs >= 90L) {
+                                    lastFlushMs = t
+                                    currentAssistantMsg = currentAssistantMsg.copy(
+                                        content = buffer.toString(),
+                                        state = TurnState.STREAMING.name
                                     )
-                                )
+                                    assistantMsg = currentAssistantMsg
+                                    saveMessage(resolvedChatId, currentAssistantMsg, ephemeral)
+                                }
                             }
-                        }
-                        is StreamEvent.Finish -> {
-                            finalLatency = evt.latencyMs
-                            finalFirstToken = evt.firstTokenMs
-                        }
-                        is StreamEvent.Failure -> {
-                            attemptFailed = evt.error
+                            is StreamEvent.Usage -> {
+                                if (evt.usage.source != UsageSource.UNKNOWN) {
+                                    usagePrompt = evt.usage.promptTokens
+                                    usageComp = evt.usage.completionTokens
+                                    usageTotal = evt.usage.totalTokens
+                                    usageCost = evt.usage.estimatedCostUsd
+                                    usageSource = evt.usage.source
+                                }
+                                evt.rateLimit?.let { rl ->
+                                    repo?.db?.rateLimitDao()?.upsert(
+                                        RateLimitEntity(
+                                            quotaGroup = rl.quotaGroup,
+                                            remainingRequests = rl.remainingRequests,
+                                            remainingTokens = rl.remainingTokens,
+                                            resetAtMillis = rl.resetAtMillis,
+                                            cooldownUntilMillis = null,
+                                            updatedAtMillis = System.currentTimeMillis()
+                                        )
+                                    )
+                                }
+                            }
+                            is StreamEvent.Finish -> {
+                                finalLatency = evt.latencyMs
+                                finalFirstToken = evt.firstTokenMs
+                            }
+                            is StreamEvent.Failure -> {
+                                attemptFailed = evt.error
+                            }
                         }
                     }
-                }
 
-                // Record attempt stats (metadata only — NEVER store prompt text in attempts!)
-                val attemptStatus = when {
-                    stoppedByUser -> "CANCELLED"
-                    attemptFailed != null -> "FAILED"
-                    else -> "SUCCESS"
-                }
-                if (!candidate.providerType.isFake) {
-                    repo?.db?.attemptDao()?.upsert(
-                        AttemptEntity(
-                            id = attemptId,
-                            turnId = turnId,
-                            providerId = candidate.providerId,
-                            modelId = candidate.modelId,
-                            quotaGroup = candidate.quotaGroup,
-                            route = candidate.baseUrl,
-                            status = attemptStatus,
-                            errorKind = attemptFailed?.kind?.name,
-                            startedAtMillis = System.currentTimeMillis(),
+                    // Record attempt stats (metadata only — NEVER store prompt text in attempts!)
+                    val attemptStatus = when {
+                        stoppedByUser -> "CANCELLED"
+                        attemptFailed != null -> "FAILED"
+                        else -> "SUCCESS"
+                    }
+                    if (!candidate.providerType.isFake) {
+                        repo?.db?.attemptDao()?.upsert(
+                            AttemptEntity(
+                                id = attemptId,
+                                turnId = turnId,
+                                providerId = candidate.providerId,
+                                modelId = candidate.modelId,
+                                quotaGroup = candidate.quotaGroup,
+                                route = candidate.baseUrl,
+                                status = attemptStatus,
+                                errorKind = attemptFailed?.kind?.name,
+                                startedAtMillis = System.currentTimeMillis(),
+                                latencyMs = finalLatency,
+                                firstTokenMs = finalFirstToken,
+                                promptTokens = usagePrompt,
+                                completionTokens = usageComp,
+                                totalTokens = usageTotal,
+                                estimatedCostUsd = usageCost,
+                                tokenSource = usageSource.name
+                            )
+                        )
+                    }
+
+                    if (stoppedByUser) {
+                        currentAssistantMsg = currentAssistantMsg.copy(
+                            content = buffer.toString(),
+                            state = TurnState.STOPPED.name,
+                            latencyMs = finalLatency,
+                            firstTokenMs = finalFirstToken
+                        )
+                        assistantMsg = currentAssistantMsg
+                        saveMessage(resolvedChatId, currentAssistantMsg, ephemeral)
+                        break
+                    }
+
+                    val err = attemptFailed
+                    if (err == null) {
+                        val content = buffer.toString()
+                        if (content.isBlank()) {
+                            lastErrorMsg = "Provider returned an empty response."
+                            currentAssistantMsg = currentAssistantMsg.copy(
+                                content = "",
+                                state = TurnState.INTERRUPTED.name,
+                                errorSummary = lastErrorMsg,
+                                latencyMs = finalLatency,
+                                firstTokenMs = finalFirstToken
+                            )
+                            assistantMsg = currentAssistantMsg
+                            saveMessage(resolvedChatId, currentAssistantMsg, ephemeral)
+                            break
+                        }
+                        currentAssistantMsg = currentAssistantMsg.copy(
+                            content = content,
+                            state = TurnState.COMPLETE.name,
+                            errorSummary = null,
                             latencyMs = finalLatency,
                             firstTokenMs = finalFirstToken,
                             promptTokens = usagePrompt,
                             completionTokens = usageComp,
                             totalTokens = usageTotal,
-                            estimatedCostUsd = usageCost,
                             tokenSource = usageSource.name
                         )
-                    )
-                }
-
-                if (stoppedByUser) {
-                    assistantMsg = assistantMsg.copy(
-                        content = buffer.toString(),
-                        state = TurnState.STOPPED.name,
-                        latencyMs = finalLatency,
-                        firstTokenMs = finalFirstToken
-                    )
-                    saveMessage(chatId, assistantMsg, state.isTemporary || state.isOfflineDemo)
-                    break
-                }
-
-                val err = attemptFailed
-                if (err == null) {
-                    val content = buffer.toString()
-                    if (content.isBlank()) {
-                        lastErrorMsg = "Provider returned an empty response."
-                        assistantMsg = assistantMsg.copy(
-                            content = "",
-                            state = TurnState.INTERRUPTED.name,
-                            errorSummary = lastErrorMsg,
-                            latencyMs = finalLatency,
-                            firstTokenMs = finalFirstToken
-                        )
-                        saveMessage(chatId, assistantMsg, state.isTemporary || state.isOfflineDemo)
+                        assistantMsg = currentAssistantMsg
+                        saveMessage(resolvedChatId, currentAssistantMsg, ephemeral)
+                        succeeded = true
                         break
-                    }
-                    assistantMsg = assistantMsg.copy(
-                        content = content,
-                        state = TurnState.COMPLETE.name,
-                        latencyMs = finalLatency,
-                        firstTokenMs = finalFirstToken,
-                        promptTokens = usagePrompt,
-                        completionTokens = usageComp,
-                        totalTokens = usageTotal,
-                        tokenSource = usageSource.name
-                    )
-                    saveMessage(chatId, assistantMsg, state.isTemporary || state.isOfflineDemo)
-                    succeeded = true
-                    break
-                } else {
-                    // Persist 429 cooldown for this quota group
-                    RetryPolicy.computeCooldownMillis(err, System.currentTimeMillis())?.let { until ->
-                        repo?.db?.rateLimitDao()?.upsert(
-                            RateLimitEntity(
-                                quotaGroup = candidate.quotaGroup,
-                                cooldownUntilMillis = until,
-                                updatedAtMillis = System.currentTimeMillis()
+                    } else {
+                        // Persist 429 cooldown for this quota group
+                        RetryPolicy.computeCooldownMillis(err, System.currentTimeMillis())?.let { until ->
+                            repo?.db?.rateLimitDao()?.upsert(
+                                RateLimitEntity(
+                                    quotaGroup = candidate.quotaGroup,
+                                    cooldownUntilMillis = until,
+                                    updatedAtMillis = System.currentTimeMillis()
+                                )
                             )
-                        )
-                    }
-                    lastErrorMsg = err.safeMessage
-                    repo?.logDiagnostic("stream", "${candidate.providerName} ${err.kind}: ${err.safeMessage}")
+                        }
+                        lastError = err
+                        val displaySummary = formatErrorSummary(err)
+                        lastErrorMsg = displaySummary
+                        repo?.logDiagnostic("stream", "${candidate.providerName} ${err.kind}: ${err.safeMessage}")
 
-                    val canFallback = RetryPolicy.shouldFallback(
-                        error = err,
-                        isAutoMode = isAuto,
-                        stoppedByUser = stoppedByUser,
-                        hasEmittedOutput = hasEmittedOutput,
-                        attemptCount = attemptCount
-                    )
-                    if (!canFallback) {
-                        assistantMsg = assistantMsg.copy(
-                            content = buffer.toString(),
-                            state = if (hasEmittedOutput) TurnState.INTERRUPTED.name else TurnState.BLOCKED.name,
-                            errorSummary = err.safeMessage,
-                            latencyMs = finalLatency,
-                            firstTokenMs = finalFirstToken
+                        val canFallback = RetryPolicy.shouldFallback(
+                            error = err,
+                            isAutoMode = isAuto,
+                            stoppedByUser = stoppedByUser,
+                            hasEmittedOutput = hasEmittedOutput,
+                            attemptCount = attemptCount
                         )
-                        saveMessage(chatId, assistantMsg, state.isTemporary || state.isOfflineDemo)
-                        break
+                        if (!canFallback) {
+                            val nextState = if (isPolicyBlock(err.kind) && !hasEmittedOutput) {
+                                TurnState.BLOCKED
+                            } else {
+                                TurnState.INTERRUPTED
+                            }
+                            currentAssistantMsg = currentAssistantMsg.copy(
+                                content = buffer.toString(),
+                                state = nextState.name,
+                                errorSummary = displaySummary,
+                                latencyMs = finalLatency,
+                                firstTokenMs = finalFirstToken
+                            )
+                            assistantMsg = currentAssistantMsg
+                            saveMessage(resolvedChatId, currentAssistantMsg, ephemeral)
+                            break
+                        }
+                    }
+                }
+
+                if (turnId != currentTurnId) return@launch
+
+                if (!succeeded && !stoppedByUser && assistantMsg != null &&
+                    assistantMsg.state != TurnState.INTERRUPTED.name && assistantMsg.state != TurnState.BLOCKED.name
+                ) {
+                    val isBlock = lastError != null && isPolicyBlock(lastError.kind)
+                    assistantMsg = assistantMsg.copy(
+                        state = if (isBlock) TurnState.BLOCKED.name else TurnState.INTERRUPTED.name,
+                        errorSummary = lastErrorMsg ?: "All eligible routes exhausted."
+                    )
+                    saveMessage(resolvedChatId, assistantMsg, ephemeral)
+                }
+
+                currentAttemptId = null
+                val finalUiTurnState = when {
+                    stoppedByUser -> TurnState.STOPPED
+                    succeeded -> TurnState.COMPLETE
+                    lastError != null && isPolicyBlock(lastError.kind) -> TurnState.BLOCKED
+                    else -> TurnState.INTERRUPTED
+                }
+                _uiState.update {
+                    it.copy(
+                        isStreaming = false,
+                        turnState = finalUiTurnState,
+                        statusNotice = if (!succeeded && !stoppedByUser) lastErrorMsg else null
+                    )
+                }
+            } catch (e: CancellationException) {
+                currentAttemptId?.let { container.providerRegistry.cancelAllForAttempt(it) }
+                currentAttemptId = null
+                throw e
+            } catch (e: Exception) {
+                val norm = ErrorNormalizer.fromException(e)
+                val summary = formatErrorSummary(norm)
+                repo?.logDiagnostic("chat", "${norm.kind}: ${norm.safeMessage}")
+                val targetChatId = chatId
+                val targetMsg = assistantMsg
+                if (targetChatId != null && targetMsg != null) {
+                    saveMessage(
+                        targetChatId,
+                        targetMsg.copy(state = TurnState.INTERRUPTED.name, errorSummary = summary),
+                        ephemeral
+                    )
+                }
+                currentAttemptId = null
+                if (turnId == currentTurnId) {
+                    _uiState.update {
+                        it.copy(
+                            isStreaming = false,
+                            turnState = TurnState.INTERRUPTED,
+                            statusNotice = summary
+                        )
                     }
                 }
             }
+        }
+    }
 
-            if (turnId != currentTurnId) return@launch
+    private fun isPolicyBlock(kind: ApiErrorKind): Boolean = when (kind) {
+        ApiErrorKind.POLICY_BLOCKED,
+        ApiErrorKind.REDIRECT_BLOCKED,
+        ApiErrorKind.SAFETY_REFUSAL -> true
+        else -> false
+    }
 
-            if (!succeeded && !stoppedByUser && assistantMsg.state != TurnState.INTERRUPTED.name && assistantMsg.state != TurnState.BLOCKED.name) {
-                assistantMsg = assistantMsg.copy(
-                    state = TurnState.BLOCKED.name,
-                    errorSummary = lastErrorMsg ?: "All eligible routes exhausted."
-                )
-                saveMessage(chatId, assistantMsg, state.isTemporary || state.isOfflineDemo)
-            }
-
-            currentAttemptId = null
-            _uiState.update {
-                it.copy(
-                    isStreaming = false,
-                    turnState = when {
-                        stoppedByUser -> TurnState.STOPPED
-                        succeeded -> TurnState.COMPLETE
-                        else -> TurnState.BLOCKED
-                    },
-                    statusNotice = if (!succeeded && !stoppedByUser) lastErrorMsg else null
-                )
-            }
+    private fun formatErrorSummary(err: app.arsumind.android.domain.NormalizedApiError): String {
+        val prefix = when (err.kind) {
+            ApiErrorKind.INTERNAL_ERROR -> "Internal error"
+            ApiErrorKind.UNAUTHORIZED_401 -> "Invalid API key"
+            ApiErrorKind.FORBIDDEN_403 -> "Access denied"
+            ApiErrorKind.RATE_LIMITED_429 -> "Rate limited"
+            ApiErrorKind.OFFLINE -> "No internet"
+            ApiErrorKind.TIMEOUT -> "Network timeout"
+            ApiErrorKind.SERVER_5XX -> "Provider server error"
+            ApiErrorKind.POLICY_BLOCKED -> "Pricing/policy restriction"
+            ApiErrorKind.SAFETY_REFUSAL -> "Safety refusal"
+            ApiErrorKind.REDIRECT_BLOCKED -> "Redirect blocked"
+            else -> null
+        }
+        return if (prefix != null && !err.safeMessage.startsWith(prefix, ignoreCase = true)) {
+            "$prefix · ${err.safeMessage}"
+        } else {
+            err.safeMessage
         }
     }
 

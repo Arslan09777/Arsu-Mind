@@ -17,11 +17,18 @@ import app.arsumind.android.domain.ProviderType
 import app.arsumind.android.domain.StreamEvent
 import app.arsumind.android.domain.TokenUsage
 import app.arsumind.android.domain.UsageSource
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.buffer
 import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -134,6 +141,8 @@ class GeminiAdapter(
                 }
                 Result.success(models)
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Result.failure(ApiFailureException(ErrorNormalizer.fromException(e)))
         }
@@ -177,122 +186,132 @@ class GeminiAdapter(
     }
 
     override fun streamChat(request: StreamChatRequest): Flow<StreamEvent> = callbackFlow {
-        val baseUrl = validateConfig(request.config).getOrElse {
-            trySend(StreamEvent.Failure(NormalizedApiError(ApiErrorKind.INVALID_INPUT_400, safeMessage = it.message ?: "Invalid URL")))
-            close()
-            return@callbackFlow
-        }
-
-        val cleanModel = request.modelId.removePrefix("models/")
-        val payload = buildGeminiPayload(request)
-        val req = Request.Builder()
-            .url("$baseUrl/models/$cleanModel:streamGenerateContent?alt=sse")
-            .header("x-goog-api-key", request.apiKey)
-            .header("Accept", "text/event-stream")
-            .header("Content-Type", "application/json")
-            .post(payload.toString().toRequestBody(jsonMedia))
-            .build()
-
-        val call = client.newCall(req)
-        activeCalls[request.attemptId] = call
-        val startedAt = System.currentTimeMillis()
-        var firstTokenAt: Long? = null
-        var finishReason = "STOP"
-        var emittedFailure = false
-
-        try {
-            call.execute().use { resp ->
-                if (!resp.isSuccessful) {
-                    val snippet = runCatching { resp.body?.string()?.take(2048) }.getOrNull()
-                    emittedFailure = true
-                    trySend(StreamEvent.Failure(ErrorNormalizer.fromHttpStatus(resp.code, snippet, resp.headers)))
-                    return@use
+        val callRef = AtomicReference<Call?>(null)
+        val worker = launch(Dispatchers.IO) {
+            try {
+                val baseUrl = validateConfig(request.config).getOrElse {
+                    trySend(StreamEvent.Failure(NormalizedApiError(ApiErrorKind.INVALID_INPUT_400, safeMessage = it.message ?: "Invalid URL")))
+                    return@launch
                 }
 
-                trySend(StreamEvent.Start(cleanModel, baseUrl))
-                val input = resp.body?.byteStream() ?: run {
-                    emittedFailure = true
-                    trySend(StreamEvent.Failure(NormalizedApiError(ApiErrorKind.INCOMPLETE_STREAM, safeMessage = "Empty stream body.")))
-                    return@use
-                }
+                val cleanModel = request.modelId.removePrefix("models/")
+                val payload = buildGeminiPayload(request)
+                val req = Request.Builder()
+                    .url("$baseUrl/models/$cleanModel:streamGenerateContent?alt=sse")
+                    .header("x-goog-api-key", request.apiKey)
+                    .header("Accept", "text/event-stream")
+                    .header("Content-Type", "application/json")
+                    .post(payload.toString().toRequestBody(jsonMedia))
+                    .build()
 
-                SseParser.parseStream(
-                    input = input,
-                    onEvent = { evt ->
-                        if (call.isCanceled()) return@parseStream false
-                        val data = evt.data.trim()
-                        if (data.isEmpty()) return@parseStream true
-                        val root = runCatching { json.parseToJsonElement(data).jsonObject }.getOrNull()
-                            ?: return@parseStream true
+                val call = client.newCall(req)
+                callRef.set(call)
+                activeCalls[request.attemptId] = call
+                val startedAt = System.currentTimeMillis()
+                var firstTokenAt: Long? = null
+                var finishReason = "STOP"
+                var emittedFailure = false
 
-                        root["error"]?.jsonObject?.let { errObj ->
-                            val msg = errObj["message"]?.jsonPrimitive?.contentOrNull
-                            emittedFailure = true
-                            trySend(
-                                StreamEvent.Failure(
-                                    NormalizedApiError(ApiErrorKind.SERVER_5XX, safeMessage = msg ?: "Gemini stream error")
-                                )
-                            )
-                            return@parseStream false
-                        }
-
-                        root["candidates"]?.jsonArray?.firstOrNull()?.jsonObject?.let { cand ->
-                            cand["finishReason"]?.jsonPrimitive?.contentOrNull?.let { fr ->
-                                finishReason = fr
-                                if (fr == "SAFETY" || fr == "PROHIBITED_CONTENT" || fr == "RECITATION") {
-                                    emittedFailure = true
-                                    trySend(
-                                        StreamEvent.Failure(
-                                            NormalizedApiError(ApiErrorKind.SAFETY_REFUSAL, safeMessage = "Gemini stopped generation ($fr).")
-                                        )
-                                    )
-                                    return@parseStream false
-                                }
-                            }
-                            val parts = cand["content"]?.jsonObject?.get("parts")?.jsonArray
-                            parts?.forEach { p ->
-                                val text = p.jsonObject["text"]?.jsonPrimitive?.contentOrNull
-                                if (!text.isNullOrEmpty()) {
-                                    if (firstTokenAt == null) firstTokenAt = System.currentTimeMillis()
-                                    trySend(StreamEvent.Delta(text))
-                                }
-                            }
-                        }
-
-                        root["usageMetadata"]?.jsonObject?.let { um ->
-                            val prompt = um["promptTokenCount"]?.jsonPrimitive?.intOrNull
-                            val comp = um["candidatesTokenCount"]?.jsonPrimitive?.intOrNull
-                            val total = um["totalTokenCount"]?.jsonPrimitive?.intOrNull
-                            if (prompt != null || comp != null || total != null) {
-                                trySend(StreamEvent.Usage(TokenUsage(prompt, comp, total, null, UsageSource.PROVIDER)))
-                            }
-                        }
-                        true
+                call.execute().use { resp ->
+                    if (!resp.isSuccessful) {
+                        val snippet = runCatching { resp.body?.string()?.take(2048) }.getOrNull()
+                        emittedFailure = true
+                        trySend(StreamEvent.Failure(ErrorNormalizer.fromHttpStatus(resp.code, snippet, resp.headers)))
+                        return@use
                     }
-                )
 
-                if (!call.isCanceled() && !emittedFailure) {
-                    val now = System.currentTimeMillis()
-                    trySend(
-                        StreamEvent.Finish(
-                            finishReason = finishReason,
-                            latencyMs = now - startedAt,
-                            firstTokenMs = firstTokenAt?.let { it - startedAt }
-                        )
+                    trySend(StreamEvent.Start(cleanModel, baseUrl))
+                    val input = resp.body?.byteStream() ?: run {
+                        emittedFailure = true
+                        trySend(StreamEvent.Failure(NormalizedApiError(ApiErrorKind.INCOMPLETE_STREAM, safeMessage = "Empty stream body.")))
+                        return@use
+                    }
+
+                    SseParser.parseStream(
+                        input = input,
+                        onEvent = { evt ->
+                            if (call.isCanceled() || !isActive) return@parseStream false
+                            val data = evt.data.trim()
+                            if (data.isEmpty()) return@parseStream true
+                            val root = runCatching { json.parseToJsonElement(data).jsonObject }.getOrNull()
+                                ?: return@parseStream true
+
+                            root["error"]?.jsonObject?.let { errObj ->
+                                val msg = errObj["message"]?.jsonPrimitive?.contentOrNull
+                                emittedFailure = true
+                                trySend(
+                                    StreamEvent.Failure(
+                                        NormalizedApiError(ApiErrorKind.SERVER_5XX, safeMessage = msg ?: "Gemini stream error")
+                                    )
+                                )
+                                return@parseStream false
+                            }
+
+                            root["candidates"]?.jsonArray?.firstOrNull()?.jsonObject?.let { cand ->
+                                cand["finishReason"]?.jsonPrimitive?.contentOrNull?.let { fr ->
+                                    finishReason = fr
+                                    if (fr == "SAFETY" || fr == "PROHIBITED_CONTENT" || fr == "RECITATION") {
+                                        emittedFailure = true
+                                        trySend(
+                                            StreamEvent.Failure(
+                                                NormalizedApiError(ApiErrorKind.SAFETY_REFUSAL, safeMessage = "Gemini stopped generation ($fr).")
+                                            )
+                                        )
+                                        return@parseStream false
+                                    }
+                                }
+                                val parts = cand["content"]?.jsonObject?.get("parts")?.jsonArray
+                                parts?.forEach { p ->
+                                    val text = p.jsonObject["text"]?.jsonPrimitive?.contentOrNull
+                                    if (!text.isNullOrEmpty()) {
+                                        if (firstTokenAt == null) firstTokenAt = System.currentTimeMillis()
+                                        trySend(StreamEvent.Delta(text))
+                                    }
+                                }
+                            }
+
+                            root["usageMetadata"]?.jsonObject?.let { um ->
+                                val prompt = um["promptTokenCount"]?.jsonPrimitive?.intOrNull
+                                val comp = um["candidatesTokenCount"]?.jsonPrimitive?.intOrNull
+                                val total = um["totalTokenCount"]?.jsonPrimitive?.intOrNull
+                                if (prompt != null || comp != null || total != null) {
+                                    trySend(StreamEvent.Usage(TokenUsage(prompt, comp, total, null, UsageSource.PROVIDER)))
+                                }
+                            }
+                            true
+                        }
                     )
+
+                    if (!call.isCanceled() && isActive && !emittedFailure) {
+                        val now = System.currentTimeMillis()
+                        trySend(
+                            StreamEvent.Finish(
+                                finishReason = finishReason,
+                                latencyMs = now - startedAt,
+                                firstTokenMs = firstTokenAt?.let { it - startedAt }
+                            )
+                        )
+                    }
                 }
+            } catch (e: CancellationException) {
+                callRef.get()?.cancel()
+                throw e
+            } catch (e: Exception) {
+                if (callRef.get()?.isCanceled() != true && isActive) {
+                    trySend(StreamEvent.Failure(ErrorNormalizer.fromException(e)))
+                }
+            } finally {
+                activeCalls.remove(request.attemptId)
+                close()
             }
-        } catch (e: Exception) {
-            if (!call.isCanceled()) {
-                trySend(StreamEvent.Failure(ErrorNormalizer.fromException(e)))
-            }
-        } finally {
-            activeCalls.remove(request.attemptId)
-            close()
         }
 
-        awaitClose { cancel(request.attemptId) }
-    }
+        awaitClose {
+            callRef.get()?.cancel()
+            cancel(request.attemptId)
+            worker.cancel()
+        }
+    }.buffer(Channel.UNLIMITED).flowOn(Dispatchers.IO)
 
     override fun cancel(attemptId: String) {
         activeCalls.remove(attemptId)?.cancel()

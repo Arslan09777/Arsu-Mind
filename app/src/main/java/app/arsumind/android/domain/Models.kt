@@ -262,6 +262,7 @@ enum class ApiErrorKind {
     INCOMPLETE_STREAM,
     REDIRECT_BLOCKED,
     POLICY_BLOCKED,
+    INTERNAL_ERROR,
     UNKNOWN
 }
 

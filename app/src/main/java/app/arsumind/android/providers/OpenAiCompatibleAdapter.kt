@@ -17,11 +17,18 @@ import app.arsumind.android.domain.ProviderType
 import app.arsumind.android.domain.StreamEvent
 import app.arsumind.android.domain.TokenUsage
 import app.arsumind.android.domain.UsageSource
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.buffer
 import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -158,6 +165,8 @@ class OpenAiCompatibleAdapter(
                     )
                 }
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             val norm = ErrorNormalizer.fromException(e)
             AuthTestResult(
@@ -291,6 +300,8 @@ class OpenAiCompatibleAdapter(
                 }
                 Result.success(discovered)
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Result.failure(ApiFailureException(ErrorNormalizer.fromException(e)))
         }
@@ -436,155 +447,163 @@ class OpenAiCompatibleAdapter(
     }
 
     override fun streamChat(request: StreamChatRequest): Flow<StreamEvent> = callbackFlow {
-        val baseUrl = validateConfig(request.config).getOrElse {
-            trySend(StreamEvent.Failure(NormalizedApiError(ApiErrorKind.INVALID_INPUT_400, safeMessage = it.message ?: "Invalid URL")))
-            close()
-            return@callbackFlow
-        }
-
-        val payload = buildChatPayload(request)
-        val reqBuilder = Request.Builder()
-            .url("$baseUrl/chat/completions")
-            .header("Authorization", "Bearer ${request.apiKey}")
-            .header("Accept", "text/event-stream")
-            .header("Content-Type", "application/json")
-            .post(payload.toString().toRequestBody(jsonMedia))
-
-        if (request.config.providerType == ProviderType.OPENROUTER) {
-            reqBuilder.header("X-Title", "ARSU Mind")
-        }
-        HostValidator.sanitizeCustomHeaders(request.config.customHeaders).forEach { (k, v) ->
-            reqBuilder.header(k, v)
-        }
-
-        val call = client.newCall(reqBuilder.build())
-        activeCalls[request.attemptId] = call
-        val startedAt = System.currentTimeMillis()
-        var firstTokenAt: Long? = null
-        var finishReason = "stop"
-        var sawDone = false
-        var emittedFailure = false
-
-        try {
-            call.execute().use { resp ->
-                if (!resp.isSuccessful) {
-                    val snippet = runCatching { resp.body?.string()?.take(2048) }.getOrNull()
-                    emittedFailure = true
-                    trySend(StreamEvent.Failure(ErrorNormalizer.fromHttpStatus(resp.code, snippet, resp.headers)))
-                    return@use
+        val callRef = AtomicReference<Call?>(null)
+        val worker = launch(Dispatchers.IO) {
+            try {
+                val baseUrl = validateConfig(request.config).getOrElse {
+                    trySend(StreamEvent.Failure(NormalizedApiError(ApiErrorKind.INVALID_INPUT_400, safeMessage = it.message ?: "Invalid URL")))
+                    return@launch
                 }
 
-                val rateSnap = ErrorNormalizer.parseRateLimitHeaders(request.config.quotaGroup, resp.headers)
-                if (rateSnap != null) {
-                    trySend(StreamEvent.Usage(TokenUsage(source = UsageSource.UNKNOWN), rateSnap))
+                val payload = buildChatPayload(request)
+                val reqBuilder = Request.Builder()
+                    .url("$baseUrl/chat/completions")
+                    .header("Authorization", "Bearer ${request.apiKey}")
+                    .header("Accept", "text/event-stream")
+                    .header("Content-Type", "application/json")
+                    .post(payload.toString().toRequestBody(jsonMedia))
+
+                if (request.config.providerType == ProviderType.OPENROUTER) {
+                    reqBuilder.header("X-Title", "ARSU Mind")
+                }
+                HostValidator.sanitizeCustomHeaders(request.config.customHeaders).forEach { (k, v) ->
+                    reqBuilder.header(k, v)
                 }
 
-                trySend(StreamEvent.Start(request.modelId, baseUrl))
+                val call = client.newCall(reqBuilder.build())
+                callRef.set(call)
+                activeCalls[request.attemptId] = call
+                val startedAt = System.currentTimeMillis()
+                var firstTokenAt: Long? = null
+                var finishReason = "stop"
+                var sawDone = false
+                var emittedFailure = false
 
-                val input = resp.body?.byteStream()
-                if (input == null) {
-                    emittedFailure = true
-                    trySend(StreamEvent.Failure(NormalizedApiError(ApiErrorKind.INCOMPLETE_STREAM, safeMessage = "Empty response body.")))
-                    return@use
-                }
+                call.execute().use { resp ->
+                    if (!resp.isSuccessful) {
+                        val snippet = runCatching { resp.body?.string()?.take(2048) }.getOrNull()
+                        emittedFailure = true
+                        trySend(StreamEvent.Failure(ErrorNormalizer.fromHttpStatus(resp.code, snippet, resp.headers)))
+                        return@use
+                    }
 
-                SseParser.parseStream(
-                    input = input,
-                    onEvent = { evt ->
-                        if (call.isCanceled()) return@parseStream false
-                        val data = evt.data.trim()
-                        if (data == "[DONE]") {
-                            sawDone = true
-                            return@parseStream false
-                        }
-                        if (data.isEmpty()) return@parseStream true
-                        val parsed = runCatching { json.parseToJsonElement(data).jsonObject }.getOrNull()
-                            ?: return@parseStream true
+                    val rateSnap = ErrorNormalizer.parseRateLimitHeaders(request.config.quotaGroup, resp.headers)
+                    if (rateSnap != null) {
+                        trySend(StreamEvent.Usage(TokenUsage(source = UsageSource.UNKNOWN), rateSnap))
+                    }
 
-                        // Mid-stream error payload check (e.g. OpenRouter SSE error object)
-                        parsed["error"]?.let { errElem ->
-                            val msg = if (errElem is JsonObject) {
-                                errElem["message"]?.jsonPrimitive?.contentOrNull
-                            } else {
-                                errElem.jsonPrimitive.contentOrNull
+                    trySend(StreamEvent.Start(request.modelId, baseUrl))
+
+                    val input = resp.body?.byteStream()
+                    if (input == null) {
+                        emittedFailure = true
+                        trySend(StreamEvent.Failure(NormalizedApiError(ApiErrorKind.INCOMPLETE_STREAM, safeMessage = "Empty response body.")))
+                        return@use
+                    }
+
+                    SseParser.parseStream(
+                        input = input,
+                        onEvent = { evt ->
+                            if (call.isCanceled() || !isActive) return@parseStream false
+                            val data = evt.data.trim()
+                            if (data == "[DONE]") {
+                                sawDone = true
+                                return@parseStream false
                             }
-                            emittedFailure = true
-                            trySend(
-                                StreamEvent.Failure(
-                                    NormalizedApiError(ApiErrorKind.SERVER_5XX, safeMessage = msg ?: "Stream error")
-                                )
-                            )
-                            return@parseStream false
-                        }
+                            if (data.isEmpty()) return@parseStream true
+                            val parsed = runCatching { json.parseToJsonElement(data).jsonObject }.getOrNull()
+                                ?: return@parseStream true
 
-                        parsed["choices"]?.jsonArray?.firstOrNull()?.jsonObject?.let { choice ->
-                            choice["finish_reason"]?.jsonPrimitive?.contentOrNull?.let { fr ->
-                                if (fr != "null" && fr.isNotBlank()) finishReason = fr
-                                if (fr == "content_filter") {
-                                    emittedFailure = true
-                                    trySend(
-                                        StreamEvent.Failure(
-                                            NormalizedApiError(
-                                                ApiErrorKind.SAFETY_REFUSAL,
-                                                safeMessage = "Provider safety filter stopped generation."
+                            // Mid-stream error payload check (e.g. OpenRouter SSE error object)
+                            parsed["error"]?.let { errElem ->
+                                val msg = if (errElem is JsonObject) {
+                                    errElem["message"]?.jsonPrimitive?.contentOrNull
+                                } else {
+                                    errElem.jsonPrimitive.contentOrNull
+                                }
+                                emittedFailure = true
+                                trySend(
+                                    StreamEvent.Failure(
+                                        NormalizedApiError(ApiErrorKind.SERVER_5XX, safeMessage = msg ?: "Stream error")
+                                    )
+                                )
+                                return@parseStream false
+                            }
+
+                            parsed["choices"]?.jsonArray?.firstOrNull()?.jsonObject?.let { choice ->
+                                choice["finish_reason"]?.jsonPrimitive?.contentOrNull?.let { fr ->
+                                    if (fr != "null" && fr.isNotBlank()) finishReason = fr
+                                    if (fr == "content_filter") {
+                                        emittedFailure = true
+                                        trySend(
+                                            StreamEvent.Failure(
+                                                NormalizedApiError(
+                                                    ApiErrorKind.SAFETY_REFUSAL,
+                                                    safeMessage = "Provider safety filter stopped generation."
+                                                )
                                             )
                                         )
-                                    )
-                                    return@parseStream false
+                                        return@parseStream false
+                                    }
+                                }
+                                val deltaContent = choice["delta"]?.jsonObject?.get("content")?.jsonPrimitive?.contentOrNull
+                                if (!deltaContent.isNullOrEmpty()) {
+                                    if (firstTokenAt == null) firstTokenAt = System.currentTimeMillis()
+                                    trySend(StreamEvent.Delta(deltaContent))
                                 }
                             }
-                            val deltaContent = choice["delta"]?.jsonObject?.get("content")?.jsonPrimitive?.contentOrNull
-                            if (!deltaContent.isNullOrEmpty()) {
-                                if (firstTokenAt == null) firstTokenAt = System.currentTimeMillis()
-                                trySend(StreamEvent.Delta(deltaContent))
-                            }
-                        }
 
-                        parsed["usage"]?.jsonObject?.let { usageObj ->
-                            val u = parseUsageObject(usageObj)
-                            trySend(StreamEvent.Usage(u))
-                        }
-                        true
-                    },
-                    onIncompleteEof = {
-                        if (!sawDone && !emittedFailure && !call.isCanceled()) {
-                            emittedFailure = true
-                            trySend(
-                                StreamEvent.Failure(
-                                    NormalizedApiError(
-                                        ApiErrorKind.INCOMPLETE_STREAM,
-                                        safeMessage = "Connection ended before completion marker."
+                            parsed["usage"]?.jsonObject?.let { usageObj ->
+                                val u = parseUsageObject(usageObj)
+                                trySend(StreamEvent.Usage(u))
+                            }
+                            true
+                        },
+                        onIncompleteEof = {
+                            if (!sawDone && !emittedFailure && !call.isCanceled() && isActive) {
+                                emittedFailure = true
+                                trySend(
+                                    StreamEvent.Failure(
+                                        NormalizedApiError(
+                                            ApiErrorKind.INCOMPLETE_STREAM,
+                                            safeMessage = "Connection ended before completion marker."
+                                        )
                                     )
                                 )
-                            )
+                            }
                         }
-                    }
-                )
-
-                if (!call.isCanceled() && !emittedFailure) {
-                    val now = System.currentTimeMillis()
-                    trySend(
-                        StreamEvent.Finish(
-                            finishReason = finishReason,
-                            latencyMs = now - startedAt,
-                            firstTokenMs = firstTokenAt?.let { it - startedAt }
-                        )
                     )
+
+                    if (!call.isCanceled() && isActive && !emittedFailure) {
+                        val now = System.currentTimeMillis()
+                        trySend(
+                            StreamEvent.Finish(
+                                finishReason = finishReason,
+                                latencyMs = now - startedAt,
+                                firstTokenMs = firstTokenAt?.let { it - startedAt }
+                            )
+                        )
+                    }
                 }
+            } catch (e: CancellationException) {
+                callRef.get()?.cancel()
+                throw e
+            } catch (e: Exception) {
+                if (callRef.get()?.isCanceled() != true && isActive) {
+                    trySend(StreamEvent.Failure(ErrorNormalizer.fromException(e, cancelledByUser = false)))
+                }
+            } finally {
+                activeCalls.remove(request.attemptId)
+                close()
             }
-        } catch (e: Exception) {
-            if (!call.isCanceled()) {
-                trySend(StreamEvent.Failure(ErrorNormalizer.fromException(e, cancelledByUser = false)))
-            }
-        } finally {
-            activeCalls.remove(request.attemptId)
-            close()
         }
 
         awaitClose {
+            callRef.get()?.cancel()
             cancel(request.attemptId)
+            worker.cancel()
         }
-    }
+    }.buffer(Channel.UNLIMITED).flowOn(Dispatchers.IO)
 
     override fun cancel(attemptId: String) {
         activeCalls.remove(attemptId)?.cancel()

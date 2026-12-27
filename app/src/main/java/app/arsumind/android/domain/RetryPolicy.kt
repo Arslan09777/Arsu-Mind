@@ -36,6 +36,7 @@ object RetryPolicy {
             ApiErrorKind.INCOMPLETE_STREAM,
             ApiErrorKind.REDIRECT_BLOCKED,
             ApiErrorKind.POLICY_BLOCKED,
+            ApiErrorKind.INTERNAL_ERROR,
             ApiErrorKind.UNKNOWN -> false
         }
     }

@@ -78,6 +78,13 @@ object ErrorNormalizer {
                 safeMessage = "Cancelled by user."
             )
         }
+        val className = e.javaClass.name
+        if (className == "android.os.NetworkOnMainThreadException") {
+            return NormalizedApiError(
+                kind = ApiErrorKind.INTERNAL_ERROR,
+                safeMessage = "Internal app error: network operation attempted on main thread."
+            )
+        }
         return when (e) {
             is UnknownHostException -> NormalizedApiError(
                 kind = ApiErrorKind.OFFLINE,
@@ -91,6 +98,14 @@ object ErrorNormalizer {
             is IOException -> NormalizedApiError(
                 kind = ApiErrorKind.OFFLINE,
                 safeMessage = LogRedactor.redact(e.message ?: "Network error")
+            )
+            is IllegalStateException,
+            is IllegalArgumentException,
+            is NullPointerException,
+            is ClassCastException,
+            is IndexOutOfBoundsException -> NormalizedApiError(
+                kind = ApiErrorKind.INTERNAL_ERROR,
+                safeMessage = "Internal app error: ${LogRedactor.redact(e.message ?: e.javaClass.simpleName)}"
             )
             else -> NormalizedApiError(
                 kind = ApiErrorKind.UNKNOWN,

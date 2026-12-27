@@ -869,7 +869,7 @@ private fun MessageItemView(
                     style = ArsuType.metadata,
                     color = tint
                 )
-                if (message.state == TurnState.INTERRUPTED.name || message.state == TurnState.STOPPED.name) {
+                if ((message.state == TurnState.INTERRUPTED.name || message.state == TurnState.STOPPED.name) && message.content.isNotBlank()) {
                     TextButton(onClick = onContinue, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)) {
                         Text(s.continueReply, style = ArsuType.metadata, color = colors.cyanFocus)
                     }

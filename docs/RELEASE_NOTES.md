@@ -1,19 +1,47 @@
-# ARSU Mind — Release Notes (`v1.0.2`, `versionCode 102`)
+# ARSU Mind — Release Notes (`v1.0.3`, `versionCode 103`)
 
 Build date: 2026-12-27
 
 ## Download
-- **Signed Release APK (`24.3 MB`, R8 minified, universal ABIs)**: [ARSU-Mind-1.0.2-102.apk](https://github.com/Arslan09777/Arsu-Mind/raw/refs/heads/releases/ARSU-Mind-1.0.2-102.apk)
-- **SHA-256 Checksum File**: [ARSU-Mind-1.0.2-102.apk.sha256](https://github.com/Arslan09777/Arsu-Mind/raw/refs/heads/releases/ARSU-Mind-1.0.2-102.apk.sha256)
+- **Signed Release APK (`24.3 MB`, R8 minified, universal ABIs)**: [ARSU-Mind-1.0.3-103.apk](https://github.com/Arslan09777/Arsu-Mind/raw/refs/heads/releases/ARSU-Mind-1.0.3-103.apk)
+- **SHA-256 Checksum File**: [ARSU-Mind-1.0.3-103.apk.sha256](https://github.com/Arslan09777/Arsu-Mind/raw/refs/heads/releases/ARSU-Mind-1.0.3-103.apk.sha256)
 
 ## Artifact & Signing Details
 - **Package ID**: `app.arsumind.android` (`minSdk 29`, `targetSdk 35`, `compileSdk 35`)
-- **Version**: `1.0.2` (`versionCode 102`) — in-place upgrade over `v1.0.1` (`101`) / `v1.0.0` (`100`)
+- **Version**: `1.0.3` (`versionCode 103`) — in-place upgrade over `v1.0.2` (`102`) / `v1.0.1` (`101`) / `v1.0.0` (`100`)
 - **APK Size**: `24,279,331` bytes
-- **APK SHA-256**: `462e10de00e6549a852e4497889e367b728594497715db03efeda134d80c5747`
+- **APK SHA-256**: `b46825ac5a4ca943c9faf0959dfbb818f8e700e71d2ec1809121d612ad6bed54`
 - **Signing Scheme**: APK Signature Scheme v3 (`apksigner verify` PASS, RSA 4096-bit)
-- **Certificate SHA-256**: `8107f93dba92277389483603476435c1c597bf705f2af2633fd5e97ca2c18705` (same identity as `v1.0.0` & `v1.0.1`)
+- **Certificate SHA-256**: `8107f93dba92277389483603476435c1c597bf705f2af2633fd5e97ca2c18705` (same identity as `v1.0.0`–`v1.0.2`)
 - **Database Schema**: `version = 2` (unchanged; zero data reset or destructive migration)
+
+## Critical Bug Fix in `v1.0.3`
+- **Fixed: `NetworkOnMainThreadException` when sending chat messages (`openrouter/free`, Gemini, Groq, NVIDIA NIM, DeepSeek, Custom HTTPS)**:
+  - **Root cause**: `OpenAiCompatibleAdapter.streamChat()` and `GeminiAdapter.streamChat()` used `callbackFlow { ... }` without `.flowOn(Dispatchers.IO)` and executed blocking `call.execute()`, SSE stream reading (`SseParser.parseStream`), and attachment decryption/encoding directly on the collector's dispatcher (`viewModelScope` / Android Main Thread). Blocking inside `callbackFlow` also delayed `awaitClose` cancellation registration.
+  - **Fix**:
+    - Wrapped `streamChat()` in both `OpenAiCompatibleAdapter` and `GeminiAdapter` with `launch(Dispatchers.IO)` + immediate `awaitClose { callRef.get()?.cancel(); cancel(...); worker.cancel() }` + `.buffer(Channel.UNLIMITED).flowOn(Dispatchers.IO)`.
+    - Explicitly rethrew `CancellationException` across `streamChat`, `listModels`, and `verifyOpenRouterKey` so coroutine cancellation is never swallowed.
+    - Moved remaining main-thread I/O (`vault.readSecret`, `importAndEncryptImage`, `deleteRef`, `clearTempAttachments`) onto `Dispatchers.IO` in `ChatViewModel`.
+    - Added `ApiErrorKind.INTERNAL_ERROR` and updated `ErrorNormalizer` / `ChatViewModel` so internal exceptions, auth errors, rate limits, offline/timeout, and server errors are clearly labeled instead of displaying `"Blocked"` / `"Block kiya gaya"`.
+    - Fixed `retryMessage()` duplicating the user prompt bubble (`hello` twice) by reusing the existing user message and replacing the failed assistant message in place (and guarding against double-tap while streaming).
+    - Enabled `StrictMode.ThreadPolicy` network detection (`detectNetwork().penaltyLog().penaltyDeathOnNetwork()`) in debug builds (`BuildConfig.DEBUG`) — never disabled or bypassed with `permitAll()`.
+    - Verified `OPENROUTER_TEST_API_KEY` absent in build VM; no `permitAll()` or `GlobalScope` anywhere in `app/src/main`.
+
+## Verification
+- `:app:testDebugUnitTest` — **38/38 PASS** (including 6 new `NetworkThreadingRegressionTest` tests)
+- `:app:testReleaseUnitTest` — **38/38 PASS**
+- `:app:lintRelease` — **PASS (0 errors)**
+- `apksigner verify --verbose --print-certs` — **PASS** (v3, RSA 4096-bit, matching cert SHA-256)
+- **64-bit 16 KB ELF alignment** — **PASS** (`16384` bytes across all 6 `.so` libs)
+
+## Known Limitations
+- `OPENROUTER_TEST_API_KEY` was not set in the build environment, and no Android emulator/physical device is attached in this VM; live authenticated streaming and Android instrumentation test execution remain for device verification (install **over `v1.0.2`** without uninstalling).
+
+---
+
+# Previous Release (`v1.0.2`, `versionCode 102`)
+- **APK**: [ARSU-Mind-1.0.2-102.apk](https://github.com/Arslan09777/Arsu-Mind/raw/refs/heads/releases/ARSU-Mind-1.0.2-102.apk)
+- **APK SHA-256**: `462e10de00e6549a852e4497889e367b728594497715db03efeda134d80c5747`
 
 ## Critical Bug Fix in `v1.0.2`
 - **Fixed: "API key saved securely." shown, but key disappeared & no models appeared**:
