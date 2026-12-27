@@ -376,6 +376,7 @@ private fun MainAppShell(
                     showMenuButton = !isTablet,
                     onOpenDrawer = { scope.launch { drawerState.open() } },
                     onOpenModelsManager = { route = AppRoute.MODELS },
+                    onOpenModelTesting = { route = AppRoute.MODEL_TESTING },
                     onOpenSettings = { route = AppRoute.SETTINGS },
                     onOpenApiKeys = { route = AppRoute.API_KEYS },
                     onOpenSearch = { route = AppRoute.SEARCH },

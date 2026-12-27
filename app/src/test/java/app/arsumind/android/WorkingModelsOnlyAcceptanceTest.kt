@@ -228,4 +228,23 @@ class WorkingModelsOnlyAcceptanceTest {
         assertEquals(1, stats.remainingTests) // only m6
         assertEquals(500L, stats.lastTestedMillis)
     }
+
+    @Test
+    fun pickerSkipsCoolingKeysAndPreservesConsent() {
+        val model = buildCandidate(7, ProviderType.GROQ, health = ModelHealthStatus.WORKING)
+        val cooling = model.copy(cooldownUntilMillis = now + 5000L)
+        val next = model.copy(credentialId = "backup", consent = model.consent.copy(allowText = false))
+        val routes = ModelSelectorFilter.pickerRoutes(listOf(cooling, next), ModelAccessPolicy(), true, false, now)
+        assertEquals(listOf(next), routes)
+        assertFalse(routes.single().consent.allowText)
+        assertTrue(ModelSelectorFilter.pickerRoutes(listOf(model), ModelAccessPolicy(), true, true, now).isEmpty())
+    }
+
+    @Test
+    fun pickerFiltersHiddenPaidUntestedAndShowsVision() {
+        val good = buildCandidate(1, ProviderType.GEMINI, health = ModelHealthStatus.WORKING, supportsVision = true)
+        val models = listOf(good.copy(isHidden = true), good.copy(healthStatus = ModelHealthStatus.NOT_TESTED),
+            good.copy(costEvidence = good.costEvidence!!.copy(status = CostStatus.PAID)), good)
+        assertEquals(listOf(good), ModelSelectorFilter.pickerRoutes(models, ModelAccessPolicy(), true, true, now))
+    }
 }

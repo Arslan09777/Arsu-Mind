@@ -131,6 +131,7 @@ fun ChatScreen(
     showMenuButton: Boolean,
     onOpenDrawer: () -> Unit,
     onOpenModelsManager: () -> Unit,
+    onOpenModelTesting: () -> Unit,
     onOpenSettings: () -> Unit,
     onOpenApiKeys: () -> Unit,
     onOpenSearch: () -> Unit = {},
@@ -678,6 +679,9 @@ fun ChatScreen(
             hasPendingImages = state.pendingAttachments.isNotEmpty(),
             onSelectAuto = { viewModel.selectAutoMode() },
             onSelectManual = { viewModel.selectManualModel(it) },
+            policy = viewModel.pickerPolicy.collectAsState().value,
+            onOpenKeys = onOpenApiKeys,
+            onOpenTesting = onOpenModelTesting,
             onOpenModelsManager = onOpenModelsManager,
             onDismiss = { viewModel.showModelPicker(false) }
         )

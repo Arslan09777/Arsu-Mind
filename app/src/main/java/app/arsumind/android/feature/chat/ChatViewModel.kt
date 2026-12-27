@@ -93,6 +93,7 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
     private val _uiState = MutableStateFlow(ChatUiState())
     val uiState: StateFlow<ChatUiState> = _uiState.asStateFlow()
 
+    val pickerPolicy = container.modelAccessPolicy
     val strictFreeEnabled: StateFlow<Boolean> = container.strictFreeEnabled
 
     val candidates: StateFlow<List<RouteCandidate>> = repo
@@ -174,6 +175,9 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
             it.copy(
                 mode = if (it.isTemporary) ChatMode.TEMPORARY else ChatMode.AUTO,
                 pinnedCandidate = null,
+                activeProviderLabel = "",
+                activeModelLabel = "",
+                statusNotice = null,
                 showModelPicker = false
             )
         }

@@ -47,6 +47,30 @@ object ModelSelectorFilter {
         return true
     }
 
+    /** Apply the live policy before deduplication, so a cooling key cannot hide a usable one. */
+    fun pickerRoutes(
+        candidates: List<RouteCandidate>, policy: ModelAccessPolicy, strict: Boolean,
+        images: Boolean, now: Long, preferredKey: String? = null
+    ): List<RouteCandidate> {
+        val context = GateRequestContext(
+            strictFreeEnabled = strict, isAutoMode = false, includesContextHistory = false,
+            hasAttachments = images, policy = policy, nowMillis = now
+        )
+        return candidates.asSequence()
+            .filter { isWorkingEligible(it, policy) && !it.providerType.isFake }
+            .filter { it.costEvidence?.status != CostStatus.PAID }
+            .filter { !images || it.capabilities.supportsVision }
+            .filter { route ->
+                // Preview eligibility after a possible consent prompt. The original route is
+                // returned unchanged and the send path must still obtain real consent.
+                val preview = route.copy(consent = route.consent.copy(allowText = true, allowImages = true))
+                CostPolicyGate.evaluate(preview, context) is GateDecision.Allow
+            }
+            .sortedByDescending { it.credentialId == preferredKey }
+            .distinctBy { it.providerId to it.modelId }
+            .toList()
+    }
+
     fun filterWorkingModels(
         candidates: List<RouteCandidate>,
         filter: String = "all",
