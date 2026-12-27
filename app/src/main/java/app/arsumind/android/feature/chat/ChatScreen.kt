@@ -355,6 +355,7 @@ fun ChatScreen(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
                     .padding(horizontal = ArsuSpacing.horizontalMargin, vertical = 2.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -870,7 +871,12 @@ private fun EmptyChatView(
         }
         Spacer(Modifier.height(24.dp))
 
-        listOf(s.suggestion1, s.suggestion2, s.suggestion3).forEachIndexed { index, chip ->
+        val hinglish = s.language == AppLanguage.HINGLISH
+        val actions = if (isOfflineDemo) listOf(s.suggestion1, s.suggestion2, s.suggestion3)
+            else listOf(if (hinglish) "Ek PDF banao with sample bills" else "Create a PDF with sample bills",
+                if (hinglish) "Dummy data ki Excel banao" else "Create Excel with dummy data",
+                if (hinglish) "Sample Word file banao" else "Create a sample Word file", s.suggestion1)
+        actions.forEachIndexed { index, chip ->
             Surface(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -984,6 +990,7 @@ private fun MessageItemView(
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Text(
+                    modifier = Modifier.weight(1f, fill = false), maxLines = 1, overflow = TextOverflow.Ellipsis,
                     text = message.modelId?.ifBlank { null } ?: message.providerName ?: "Arsu",
                     style = ArsuType.metadata.copy(fontWeight = FontWeight.SemiBold),
                     color = colors.primary
@@ -1038,9 +1045,9 @@ private fun MessageItemView(
             // Footer: "Groq · <model> · 2.3 s" (omit unknown details)
             val footerParts = buildList {
                 message.providerName?.takeIf { it.isNotBlank() }?.let { add(it) }
-                message.modelId?.takeIf { it.isNotBlank() }?.let { add(it) }
+
                 message.latencyMs?.let { add(String.format("%.1f s", it / 1000.0)) }
-                message.switchReason?.takeIf { it.isNotBlank() }?.let { add(it) }
+
             }
             if (footerParts.isNotEmpty()) {
                 Text(
@@ -1050,9 +1057,8 @@ private fun MessageItemView(
                 )
             }
 
-            val ready = message.content.isNotBlank() && message.state != TurnState.STREAMING.name &&
-                !message.content.startsWith("Details needed · ") && !message.content.startsWith("Details chahiye · ") &&
-                !message.content.contains("<!DOCTYPE html", ignoreCase = true)
+            val ready = message.content.isNotBlank() && message.state == TurnState.COMPLETE.name &&
+                !app.arsumind.android.core.tools.ChatAgent.isIncomplete(message.content)
             val hasTable = remember(ready, message.content) {
                 ready && '|' in message.content && DocumentExporter.hasMarkdownTable(message.content)
             }

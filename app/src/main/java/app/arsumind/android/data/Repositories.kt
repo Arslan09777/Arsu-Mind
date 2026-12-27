@@ -91,6 +91,14 @@ class ArsuRepository(
     val businessProfiles: Flow<List<BusinessProfileEntity>> = db.businessProfileDao().observeAll()
     val modelHealthTester = app.arsumind.android.domain.ModelHealthTester(this)
 
+    // Keep key preferences in memory only. Never write a credential or secret into model metadata.
+    private val testedKeys = MutableStateFlow<Map<Pair<String,String>,String>>(emptyMap())
+    fun preferTestedKey(c: RouteCandidate) {
+        testedKeys.update { it + ((c.providerId to c.modelId) to c.credentialId) }
+    }
+    private fun preferVerified(routes: List<RouteCandidate>, keys: Map<Pair<String,String>,String>) =
+        if (keys.isEmpty()) routes else routes.sortedByDescending { keys[it.providerId to it.modelId] == it.credentialId }
+
     fun observeAllRouteCandidates(): Flow<List<RouteCandidate>> = combine(
         providers,
         credentials,
@@ -99,7 +107,7 @@ class ArsuRepository(
         rateLimits
     ) { provs, creds, mods, evs, rls ->
         buildRouteCandidates(provs, creds, mods, evs, rls, emptyList())
-    }.flowOn(Dispatchers.Default).conflate()
+    }.combine(testedKeys) { routes, keys -> preferVerified(routes, keys) }.flowOn(Dispatchers.Default).conflate()
 
     suspend fun getRouteCandidatesSnapshot(): List<RouteCandidate> = withContext(Dispatchers.IO) {
         val provs = db.providerDao().getAll()
@@ -108,7 +116,7 @@ class ArsuRepository(
         val evs = db.costEvidenceDao().getAll()
         val rls = db.rateLimitDao().getAll()
         val recent = db.attemptDao().getSince(System.currentTimeMillis() - 7L * 24L * 3600_000L)
-        buildRouteCandidates(provs, creds, mods, evs, rls, recent)
+        preferVerified(buildRouteCandidates(provs, creds, mods, evs, rls, recent), testedKeys.value)
     }
 
     private fun buildRouteCandidates(
@@ -543,7 +551,7 @@ class ArsuRepository(
                 isRetired = false,
                 isManual = prev?.isManual ?: false,
                 updatedAtMillis = now,
-                healthStatus = prev?.healthStatus ?: "NOT_TESTED",
+                healthStatus = if (prev?.healthStatus == "DEPRECATED") "NOT_TESTED" else prev?.healthStatus ?: "NOT_TESTED",
                 lastTestedMillis = prev?.lastTestedMillis,
                 lastTestError = prev?.lastTestError.orEmpty(),
                 lastLatencyMs = prev?.lastLatencyMs,
@@ -558,13 +566,14 @@ class ArsuRepository(
                 customDisplayName = prev?.customDisplayName,
                 capabilitiesCsv = capsCsv,
                 userApprovedLimitedFree = prev?.userApprovedLimitedFree ?: false,
-                supportsStructuredOutput = m.capabilities.supportsStructuredOutput,
+                supportsStructuredOutput = m.capabilities.supportsStructuredOutput || prev?.supportsStructuredOutput == true,
                 supportsToolCalling = m.capabilities.supportsToolCalling
             )
         }
         db.modelDao().upsertAll(modelEntities)
         val activeIds = models.map { it.modelId }
-        if (activeIds.isNotEmpty()) {
+        // A single account's catalogue cannot retire models offered by a sibling key.
+        if (activeIds.isNotEmpty() && db.credentialDao().getForProvider(prov.id).size == 1) {
             db.modelDao().markRetiredNotIn(prov.id, activeIds)
         }
         // Targeted UPDATE prevents ON DELETE CASCADE on credentials & models!

@@ -8,7 +8,7 @@ import java.time.LocalDate
 /** Provider-neutral tool calls. A completion can fill arguments but never grant itself permissions. */
 object ChatAgent {
     enum class Format { PDF, DOCX, XLSX, CSV, PPTX }
-    data class Plan(val formats: List<Format>, val kind: String, val sample: Boolean, val reuse: Boolean)
+    data class Plan(val formats: List<Format>, val kind: String, val sample: Boolean, val reuse: Boolean, val copies: Int = 1, val generic: Boolean = false)
     data class Draft(val title: String, val body: String) {
         fun preview() = "# $title\n\n$body"
     }
@@ -19,7 +19,7 @@ object ChatAgent {
     }
 
     private val format = Regex("""(?i)\b(pdf|word(?: document)?|docx|excel|spreadsheet|xlsx|csv|pptx?|slides|presentation)\b|पीडीएफ|एक्सेल""")
-    private val bill = Regex("""(?i)\b(invoice|quotation|bill|receipt)\b|इनवॉइस|बिल""")
+    private val bill = Regex("""(?i)\b(invoices?|quotations?|bills?|receipts?)\b|इनवॉइस|बिल""")
     private val create = Regex("""(?i)\b(make|generate|draft|prepare|create|convert|export|save|send|download|bana\w*|bna\w*|karo|kro|kar do|kr do|de do|chahiye|nikalo|update|edit|add|change)\b|बना|कर दो|चाहिए""")
     private val sample = Regex("""(?i)\b(test|sample|demo|example|dummy)\b|सैंपल|टेस्ट""")
     private val advice = Regex("""(?i)\b(how|explain|kaise|tutorial|difference|kya hai|what is|why|html|code|don't|do not|mat|nahi|cancel|stop)\b|कैसे|मत बन""")
@@ -52,7 +52,7 @@ object ChatAgent {
         val match = bill.find(reference)?.value?.lowercase()
         val kind = when {
             image && direct.any { it in sheet } -> "table"
-            match == "quotation" -> "quotation"
+            match?.startsWith("quotation") == true -> "quotation"
             match != null -> "invoice"
             else -> "document"
         }
@@ -65,7 +65,16 @@ object ChatAgent {
         val targets = direct.ifEmpty { if (ref) formats(prev) else emptyList() }.ifEmpty { listOf(Format.PDF) }
         val convert = Regex("""(?i)\b(isko|isi|isse|same|this|that|previous)\b|इसको|इसी""").containsMatchIn(text) && direct.isNotEmpty() && !image &&
             !Regex("""(?i)\b(update|edit|change|add|badal|remove|replace|new)\b|\d""").containsMatchIn(text)
-        return Plan(targets, kind, !image && sample.containsMatchIn(text), convert)
+        val demo = !image && sample.containsMatchIn(text)
+        val amount = Regex("""(?i)\b(\d+)\s+(?:sample\s+|dummy\s+)?(?:bills?|invoices?|receipts?|quotations?)\b""")
+            .find(text)?.groupValues?.get(1)
+        val copies = if (demo) amount?.toIntOrNull() ?: if (match?.endsWith("s") == true) 2 else 1 else 1
+        // A named subject or supplied data must go through the model, never an unrelated template.
+        val remaining = text.replace(Regex("""(?i)\b(?:\d+\s+(?=(?:sample\s+|dummy\s+)?(?:bills?|invoices?|receipts?|quotations?)\b)|one|ek|a|an|the|with|of|some|me|for|and|or|aur|ka|ki|ke|ko|mein|me|file|files|please|do|de|deta|data|temp|only|sirf|mujhe|agent)\b"""), " ")
+        val generic = demo && listOf(format, bill, sample, create).fold(remaining) { rest, regex ->
+            rest.replace(regex, " ")
+        }.none { it.isLetterOrDigit() }
+        return Plan(targets, kind, demo, convert, copies, generic && copies in 1..20)
     }
 
     fun question(task: Plan, question: String, hl: Boolean): String {
@@ -74,6 +83,12 @@ object ChatAgent {
     }
 
     fun resolve(input: String, users: List<String>, last: String?, image: Boolean): Plan? {
+        // A format correction is scoped to the latest request. Never reinterpret "PDF nahi" as consent.
+        val correction = Regex("""(?i)^(?:(?:nahi|nahin|no|नहीं)[, ]+)?(?:only|sirf|just|सिर्फ)\s+(?:pdf|xlsx|excel|word|docx|pptx?|csv|पीडीएफ|एक्सेल)[.! ]*$""")
+        if (!image && correction.matches(input.trim())) {
+            val original = users.lastOrNull()?.let { plan(it, users.dropLast(1), false) }
+            if (original != null) return original.copy(formats = formats(input), reuse = false)
+        }
         val explicit = input.trim().startsWith("/agent ", true) ||
             localCalculation(input) != null ||
             Regex("""(?i)\b(calculate|gst|discount|profit margin|average|stats)\b""").containsMatchIn(input) &&
@@ -98,7 +113,7 @@ object ChatAgent {
             formats(input).isEmpty() && !bill.containsMatchIn(input) &&
             bill.containsMatchIn(last.orEmpty().take(600))) {
             val kind = if (last.orEmpty().contains("quotation", true)) "quotation" else "invoice"
-            return Plan(direct?.formats ?: listOf(Format.PDF), kind, true, false)
+            return Plan(direct?.formats ?: listOf(Format.PDF), kind, true, false, generic = true)
         }
         return direct
     }
@@ -118,10 +133,27 @@ object ChatAgent {
     fun sampleBill(plan: Plan, hl: Boolean): Draft? {
         if (!plan.sample || plan.kind !in listOf("invoice","quotation")) return null
         val kind = if (plan.kind == "invoice") "Invoice" else "Quotation"
-        val data = BillDraft("Sample Studio", "Demo Client", "SAMPLE-001",
-            LocalDate.now().toString(), "Website design | 1 | 50000\nHosting | 1 | 5000", "18")
-        return Draft("Sample $kind", data.render(hl))
+        val sections = (1..plan.copies.coerceIn(1,20)).map { index ->
+            val data = BillDraft("Sample Studio", "Demo Client $index", "SAMPLE-" + index.toString().padStart(3, '0'),
+                LocalDate.now().toString(), "Website design | 1 | 50000\nHosting | $index | 5000", "18")
+            data.render(hl)
+        }
+        return Draft("Sample $kind", sections.joinToString("\n\n## Next sample bill\n\n"))
     }
+
+    fun localSample(plan: Plan, hl: Boolean): Draft? {
+        if (!plan.generic || !plan.sample || plan.formats.isEmpty()) return null
+        sampleBill(plan, hl)?.let { return it }
+        val title = if (hl) "Sample sales • Demo" else "Sample sales report"
+        val rows = "| SKU | Item | Qty | Price | Amount |\n| --- | --- | --- | --- | --- |\n" +
+            "| 001 | Shirt | 2 | 500 | 1000 |\n| 002 | Jeans | 1 | 900 | 900 |\n| 003 | Cap | 3 | 100 | 300 |"
+        val body = if (plan.formats.any { it in sheet }) rows else
+            "## Overview\n\n6 items • INR 2,200\n\n## Sales\n\n$rows\n\n## Total\n\nINR 2,200"
+        return Draft(title, body)
+    }
+
+    fun isIncomplete(body: String): Boolean =
+        Regex("""(?im)^\s*(?:#+\s*)?(?:required details|details (?:needed|chahiye)|please (?:specify|provide|share)|once you provide|I (?:cannot|can't) generate|model se sahi file|the model returned invalid|<!doctype|<html|<script|<body|<style)""").containsMatchIn(body)
 
     fun prompt(plan: Plan): String {
         if (plan.kind == "assistant") return """
@@ -213,7 +245,7 @@ object ChatAgent {
                 Draft(obj.field("title",80), obj.field("body", 120000))
             }
         }
-        require(draft.title.none { it in "\r\n" } && draft.body.isNotBlank())
+        require(draft.title.none { it in "\r\n" } && draft.body.isNotBlank() && !isIncomplete(draft.body))
         return Reply.Ready(draft)
     }
 

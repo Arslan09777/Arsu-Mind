@@ -104,16 +104,19 @@ fun ModelTestingScreen(
     var refreshing by remember { mutableStateOf(false) }
     var showHistory by remember { mutableStateOf(false) }
 
-    val eligibleAll = remember(candidates) {
-        candidates.filter { c ->
-            c.providerEnabled && c.credentialEnabled && !c.isHidden && !c.isRetired &&
-                c.capabilities.isChatCompatible && c.healthStatus != ModelHealthStatus.DEPRECATED &&
-                (c.providerType.isCustom || c.costEvidence?.status in setOf(
-                    app.arsumind.android.domain.CostStatus.VERIFIED_FREE,
-                    app.arsumind.android.domain.CostStatus.LIMITED_FREE
-                ))
-        }.distinctBy { it.providerId to it.modelId }
+    val strict by container.strictFreeEnabled.collectAsState()
+    fun eligible(routes: List<app.arsumind.android.domain.RouteCandidate>) = routes.filter { c ->
+        val ev = c.costEvidence
+        c.providerEnabled && c.credentialEnabled && !c.providerType.isFake && !c.isHidden &&
+            !c.isRetired && c.capabilities.isChatCompatible && c.healthStatus != ModelHealthStatus.DEPRECATED &&
+            ev?.status != CostStatus.PAID && (c.providerType.isCustom ||
+            (ev != null && !ev.hasPaidExtrasRisk &&
+            (ev.status == CostStatus.VERIFIED_FREE && policy.enableFreeModels ||
+            ev.status == CostStatus.LIMITED_FREE && policy.enableLimitedFreeModels &&
+                (ev.hardStopVerified || c.userApprovedLimitedFree || !strict))))
     }
+    val eligibleAll = remember(candidates, strict, policy) { eligible(candidates).distinctBy { it.providerId to it.modelId } }
+    var syncReport by rememberSaveable { mutableStateOf("") }
     val untestedAll = remember(eligibleAll) {
         eligibleAll.filter { it.healthStatus == ModelHealthStatus.NOT_TESTED }
     }
@@ -132,11 +135,13 @@ fun ModelTestingScreen(
     }
 
     val startBatch: (List<app.arsumind.android.domain.RouteCandidate>, String) -> Unit = { list, label ->
-        if (list.isEmpty()) {
+        if (refreshing) Unit else if (list.isEmpty()) {
             scope.launch { snackbar.showSnackbar(if (isHl) "$label ke liye koi model nahi mila." else "No models found for $label.") }
         } else {
             val started = repo?.modelHealthTester?.startQueue(
-                candidates = list,
+                candidates = (list.map { it.providerId to it.modelId }.toSet()).let { ids ->
+                    eligible(candidates).filter { (it.providerId to it.modelId) in ids }
+                },
                 mode = selectedMode,
                 allowUnapprovedLimitedFree = !container.strictFreeEnabled.value && policy.enableLimitedFreeModels,
                 includeDeprecated = false
@@ -150,20 +155,32 @@ fun ModelTestingScreen(
         }
     }
 
-    val refreshAllCatalogues: () -> Unit = {
-        if (!refreshing && credentials.isNotEmpty()) {
-            refreshing = true
-            scope.launch {
-                var total = 0
-                credentials.filter { it.enabled }.forEach { cred ->
-                    val res = repo?.testAndSyncModels(cred.id)
-                    if (res != null) total += res.models.size
+    fun refreshAllCatalogues(test: Boolean) {
+        val store = repo ?: return
+        if (refreshing || progress.isRunning) return
+        refreshing = true
+        syncReport = ""
+        scope.launch {
+            try {
+                val successful = mutableSetOf<String>()
+                val results = mutableListOf<String>()
+                for (cred in credentials.filter { it.enabled }) {
+                    val name = providers.firstOrNull { it.id == cred.providerId }?.name ?: "API"
+                    val result = try { store.testAndSyncModels(cred.id) }
+                    catch (cancel: kotlinx.coroutines.CancellationException) { throw cancel }
+                    catch (_: Exception) { null }
+                    if (result != null && result.error == null) successful.add(cred.id)
+                    results.add("$name · ${cred.alias} · " + if (result == null) "Failed"
+                        else "${result.status} · ${result.models.size} listed")
+                    syncReport = results.joinToString("\n")
                 }
-                refreshing = false
-                snackbar.showSnackbar(
-                    if (isHl) "$total models refresh ho gaye." else "Refreshed $total models."
-                )
-            }
+                if (test) {
+                    val fresh = eligible(store.getRouteCandidatesSnapshot()).filter { it.credentialId in successful }
+                    if (fresh.isEmpty()) syncReport += "\nNo eligible routes. Check API keys and model access."
+                    else if (!store.modelHealthTester.startQueue(fresh, selectedMode, !strict && policy.enableLimitedFreeModels))
+                        syncReport += "\nTesting already running."
+                }
+            } finally { refreshing = false }
         }
     }
 
@@ -191,7 +208,7 @@ fun ModelTestingScreen(
                     IconButton(onClick = { showHistory = true }) {
                         Icon(Icons.Rounded.History, contentDescription = "View Test History", tint = colors.primary)
                     }
-                    IconButton(enabled = !refreshing && credentials.isNotEmpty(), onClick = refreshAllCatalogues) {
+                    IconButton(enabled = !refreshing && credentials.isNotEmpty(), onClick = { refreshAllCatalogues(false) }) {
                         if (refreshing) CircularProgressIndicator(modifier = Modifier.size(20.dp), color = colors.cyanFocus, strokeWidth = 2.dp)
                         else Icon(Icons.Rounded.Refresh, contentDescription = "Refresh Models", tint = colors.cyanFocus)
                     }
@@ -207,6 +224,17 @@ fun ModelTestingScreen(
             verticalArrangement = Arrangement.spacedBy(12.dp),
             contentPadding = PaddingValues(bottom = 28.dp)
         ) {
+            item {
+                Button(onClick = { refreshAllCatalogues(true) },
+                    enabled = !refreshing && !progress.isRunning && credentials.any { it.enabled },
+                    modifier = Modifier.fillMaxWidth()) {
+                    Text(if (refreshing) "Syncing…" else if (isHl) "Sab keys sync + test karo" else "Sync & test all keys")
+                }
+                Text(if (isHl) "Tests quota use karte hain. Custom API ki pricing khud check karein."
+                    else "Tests consume quota. Check your custom endpoint pricing.",
+                    style = ArsuType.metadata, color = colors.secondaryText)
+                if (syncReport.isNotEmpty()) Text(syncReport, style = ArsuType.metadata, color = colors.cyanFocus)
+            }
             // Mode Selector & Estimate
             item {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {

@@ -145,7 +145,10 @@ internal class ReportPdf {
                 paragraph(title, 24f, true)
                 for ((index, b) in blocks.withIndex()) when (b) {
                     is DocumentLayout.Paragraph -> if (index != 0 || b.value != title) {
-                        if (b.heading) paragraph(b.value, 14f, true, accent) else paragraph(b.value)
+                        if (b.heading && b.value == "Next sample bill" && title == "Sample Invoice") {
+                            nextPage()
+                            paragraph(title, 24f, true)
+                        } else if (b.heading) paragraph(b.value, 14f, true, accent) else paragraph(b.value)
                     }
                     is DocumentLayout.Table -> table(b.rows)
                 }

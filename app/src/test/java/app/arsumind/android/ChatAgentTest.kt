@@ -7,6 +7,34 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ChatAgentTest {
+    @Test fun sampleBillsAndCorrectionWorkOffline() {
+        val prompt = "ek pdf banao with sample bills"
+        val plan = requireNotNull(ChatAgent.resolve(prompt, emptyList(), null, false))
+        val fixed = requireNotNull(ChatAgent.resolve("nahi only pdf", listOf(prompt),
+            "Details chahiye · document · PDF\n\nExcel?", false))
+        for (p in listOf(plan, fixed)) {
+            assertEquals(listOf(Format.PDF), p.formats)
+            val demo = requireNotNull(ChatAgent.localSample(p, true))
+            assertTrue(demo.body.contains("SAMPLE-001"))
+            assertTrue(demo.body.contains("SAMPLE-002"))
+            assertFalse(ChatAgent.isIncomplete(demo.body))
+        }
+        assertNull(ChatAgent.resolve("pdf nahi", listOf(prompt), null, false))
+    }
+
+    @Test fun sampleFilesAndIncompleteResponse() {
+        for (prompt in listOf("create a excel file with a one dummy deta",
+            "Dummy data ki Excel banao", "Sample Word file banao", "Create a sample PPT")) {
+            val p = requireNotNull(ChatAgent.resolve(prompt, emptyList(), null, false))
+            assertNotNull(prompt, ChatAgent.localSample(p, false))
+        }
+        assertTrue(ChatAgent.isIncomplete("# Sample Bill PDF Draft\n## Required Details\nPlease specify:"))
+        val p = requireNotNull(ChatAgent.plan("sample invoice for 12 chairs PDF", emptyList(), false))
+        assertNull(ChatAgent.localSample(p, false))
+        val real = requireNotNull(ChatAgent.plan("invoice PDF banao", emptyList(), false))
+        assertNull(ChatAgent.localSample(real, true))
+    }
+
     @Test fun followUpWithNoFormatUsesLocalInvoice() {
         val task = requireNotNull(ChatAgent.resolve("ok test bana do",
             listOf("Ek sales invoice PDF banao"), "Share details or sample?", false))

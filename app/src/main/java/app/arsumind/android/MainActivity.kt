@@ -480,7 +480,7 @@ private fun MainAppShell(
                 drawerContent = {
                     ModalDrawerSheet(
                         drawerContainerColor = colors.surface,
-                        modifier = Modifier.width(300.dp)
+                        modifier = Modifier.fillMaxWidth(.88f)
                     ) {
                         drawerContent()
                     }
@@ -505,26 +505,28 @@ private fun AppDrawerContent(
     val s = ArsuTheme.strings
     val pinned = remember(activeChats) { activeChats.filter { it.isPinned } }
     val recent = remember(activeChats) { activeChats.filterNot { it.isPinned } }
-
-    // Exact drawer order per build plan section 06:
-    // New chat, Search, pinned chats, recent chats, Archived, Models, API keys, Usage, Settings, Lock shortcut.
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .statusBarsPadding()
-            .navigationBarsPadding()
-            .padding(vertical = 12.dp)
-    ) {
-        Box(modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
-            ArsuWordmark(markSize = 26.dp, fontSize = 19.sp, knockoutColor = colors.surface)
-        }
-        Spacer(Modifier.height(6.dp))
-
-        DrawerItemRow(Icons.Rounded.AddComment, s.newChat, onNewChat, accent = colors.cyanFocus)
-        DrawerItemRow(Icons.Rounded.Search, s.navSearch, { onNavigate(AppRoute.SEARCH) })
-        HorizontalDivider(color = colors.divider, modifier = Modifier.padding(vertical = 6.dp, horizontal = 16.dp))
-
+    var workspace by rememberSaveable { mutableStateOf(false) }
+    val hl = s.language == AppLanguage.HINGLISH
+    Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
         LazyColumn(modifier = Modifier.weight(1f)) {
+            item {
+                Box(modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp)) {
+                    ArsuWordmark(markSize = 26.dp, fontSize = 19.sp, knockoutColor = colors.surface)
+                }
+                DrawerItemRow(Icons.Rounded.AddComment, s.newChat, onNewChat, accent = colors.cyanFocus)
+                DrawerItemRow(Icons.Rounded.Search, s.navSearch, { onNavigate(AppRoute.SEARCH) })
+                Row(Modifier.fillMaxWidth().padding(12.dp).background(colors.raisedSheet, RoundedCornerShape(16.dp)).padding(4.dp)) {
+                    listOf("Chats", if (hl) "Tools aur models" else "Workspace").forEachIndexed { i, title ->
+                        val selected = workspace == (i == 1)
+                        Text(title, color = if (selected) colors.cyanFocus else colors.secondaryText,
+                            style = ArsuType.button, textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                            modifier = Modifier.weight(1f).background(if (selected) colors.cyanFocus.copy(alpha = .12f)
+                                else colors.raisedSheet, RoundedCornerShape(12.dp)).clickable { workspace = i == 1 }
+                                .padding(vertical = 14.dp, horizontal = 4.dp))
+                    }
+                }
+            }
+            if (!workspace) {
             if (pinned.isNotEmpty()) {
                 item {
                     Text(
@@ -547,25 +549,30 @@ private fun AppDrawerContent(
                         modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)
                     )
                 }
-                items(recent.take(25), key = { "rec_${it.id}" }) { chat ->
+                items(recent, key = { "rec_${it.id}" }) { chat ->
                     ChatHistoryRow(chat.title, pinned = false) { onOpenChat(chat.id) }
                 }
             }
+                item {
+                    HorizontalDivider(color = colors.divider)
+                    DrawerItemRow(Icons.Rounded.Archive, s.navArchived, { onNavigate(AppRoute.ARCHIVED) })
+                    DrawerItemRow(Icons.Rounded.Delete, s.navTrash, { onNavigate(AppRoute.TRASH) })
+                }
+            } else {
+                item {
+                    DrawerItemRow(Icons.Rounded.Build, "ARSU Tools", { onNavigate(AppRoute.TOOLS) }, accent = colors.cyanFocus)
+                    DrawerItemRow(Icons.Rounded.Folder, "ARSU Files", { onNavigate(AppRoute.FILES) })
+                    HorizontalDivider(color = colors.divider, modifier = Modifier.padding(12.dp))
+                    DrawerItemRow(Icons.Rounded.Memory, s.navModels, { onNavigate(AppRoute.MODELS) })
+                    DrawerItemRow(Icons.Rounded.Science, "Model Testing", { onNavigate(AppRoute.MODEL_TESTING) }, accent = colors.cyanFocus)
+                    DrawerItemRow(Icons.Rounded.Key, s.navApiKeys, { onNavigate(AppRoute.API_KEYS) })
+                    DrawerItemRow(Icons.Rounded.BarChart, s.navUsage, { onNavigate(AppRoute.USAGE) })
+                }
+            }
         }
-
-        HorizontalDivider(color = colors.divider, modifier = Modifier.padding(vertical = 6.dp, horizontal = 16.dp))
-        DrawerItemRow(Icons.Rounded.Archive, s.navArchived, { onNavigate(AppRoute.ARCHIVED) })
-        DrawerItemRow(Icons.Rounded.Delete, s.navTrash, { onNavigate(AppRoute.TRASH) })
-        DrawerItemRow(Icons.Rounded.Build, "ARSU Tools", { onNavigate(AppRoute.TOOLS) }, accent = colors.cyanFocus)
-        DrawerItemRow(Icons.Rounded.Folder, "ARSU Files", { onNavigate(AppRoute.FILES) })
-        DrawerItemRow(Icons.Rounded.Memory, s.navModels, { onNavigate(AppRoute.MODELS) })
-        DrawerItemRow(Icons.Rounded.Science, "Model Testing", { onNavigate(AppRoute.MODEL_TESTING) }, accent = colors.cyanFocus)
-        DrawerItemRow(Icons.Rounded.Key, s.navApiKeys, { onNavigate(AppRoute.API_KEYS) })
-        DrawerItemRow(Icons.Rounded.BarChart, s.navUsage, { onNavigate(AppRoute.USAGE) })
+        HorizontalDivider(color = colors.divider)
         DrawerItemRow(Icons.Rounded.Settings, s.navSettings, { onNavigate(AppRoute.SETTINGS) })
-        if (showLockShortcut) {
-            DrawerItemRow(Icons.Rounded.Lock, s.navAppLock, onLockApp, accent = colors.limitedWarning)
-        }
+        if (showLockShortcut) DrawerItemRow(Icons.Rounded.Lock, s.navAppLock, onLockApp, accent = colors.limitedWarning)
     }
 }
 

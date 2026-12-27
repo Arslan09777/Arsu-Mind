@@ -140,7 +140,7 @@ fun ModelsScreen(
             scope.launch { snackbar.showSnackbar("No eligible chat models to test.") }
         } else {
             scope.launch {
-                repo?.modelHealthTester?.runQueue(eligible, allowUnapprovedLimitedFree = policy.enableLimitedFreeModels)
+                repo?.modelHealthTester?.runQueue(eligible, allowUnapprovedLimitedFree = !container.strictFreeEnabled.value && policy.enableLimitedFreeModels)
             }
         }
     }

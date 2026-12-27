@@ -100,6 +100,13 @@ fun ModelPickerBottomSheet(
         ModelSelectorFilter.pickerRoutes(candidates, policy, strictFreeEnabled, hasPendingImages,
             now, selectedCandidate?.credentialId)
     }
+    val catalog = remember(candidates) {
+        candidates.filter { it.credentialEnabled && it.providerEnabled && !it.providerType.isFake &&
+            !it.isHidden && !it.isRetired && it.capabilities.isChatCompatible &&
+            it.costEvidence?.status != CostStatus.PAID }.distinctBy { it.providerId to it.modelId }
+    }
+    val byProvider = remember(catalog) { catalog.groupBy { it.providerId } }
+    var detailsOpen by rememberSaveable { mutableStateOf(false) }
     val visible = remember(working, filter, query) {
         ModelSelectorFilter.filterWorkingModels(working, filter, query, policy)
     }
@@ -155,11 +162,13 @@ fun ModelPickerBottomSheet(
             ) {
                 item("filters") {
                     Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        listOf(
+                        (listOf(
                             "all" to (if (hl) "Sab" else "All"), "fav" to s.filterFavorites,
                             "vision" to s.filterVision, "coding" to "Coding",
                             "reasoning" to "Reasoning", "custom" to "Custom"
-                        ).forEach { (id, label) ->
+                        ) + byProvider.map { (id, routes) ->
+                            "provider:$id" to "${routes.first().providerName} · ${working.count { it.providerId == id }}/${routes.size}"
+                        }).forEach { (id, label) ->
                             FilterChip(selected = filter == id, onClick = { filter = if (filter == id) "all" else id },
                                 label = { Text(label, style = ArsuType.metadata) },
                                 colors = FilterChipDefaults.filterChipColors(
@@ -177,6 +186,31 @@ fun ModelPickerBottomSheet(
                         onClick = onSelectAuto,
                         leading = { Icon(Icons.Rounded.AutoAwesome, null, tint = colors.cyanFocus) }
                     )
+                }
+                item("catalog") {
+                    TextButton(onClick = { detailsOpen = !detailsOpen }) {
+                        Text("${working.size} ready / ${catalog.size} listed  ·  " +
+                            if (detailsOpen) "−" else if (hl) "Baaki kyun? +" else "Details +", color = colors.cyanFocus)
+                    }
+                    if (detailsOpen) {
+                        byProvider.forEach { (id, models) ->
+                            val readyIds = working.filter { it.providerId == id }.map { it.modelId }.toSet()
+                            val reasons = models.filterNot { it.modelId in readyIds }.groupingBy {
+                                when {
+                                    hasPendingImages && !it.capabilities.supportsVision -> "No vision"
+                                    (it.cooldownUntilMillis ?: 0L) > now -> "Cooldown"
+                                    it.costEvidence?.status == CostStatus.LIMITED_FREE &&
+                                        !it.userApprovedLimitedFree && it.costEvidence?.hardStopVerified != true && strictFreeEnabled -> "Review access"
+                                    it.healthStatus.name == "WORKING" -> "Refresh / settings"
+                                    else -> it.healthStatus.name.lowercase().replace('_', ' ')
+                                }
+                            }.eachCount()
+                            Text("${models.first().providerName} · ${readyIds.size}/${models.size}  " +
+                                reasons.entries.joinToString(" · ") { "${it.key}: ${it.value}" },
+                                style = ArsuType.metadata, color = colors.secondaryText)
+                        }
+                        TextButton(onClick = { onDismiss(); onOpenModelsManager() }) { Text(s.navModels) }
+                    }
                 }
                 item("count") {
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {

@@ -22,7 +22,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 enum class TestingMode(val labelEn: String, val labelHl: String, val maxOutputTokens: Int) {
     QUICK("Quick Test", "Quick Test", 32),
     STANDARD("Standard Test", "Standard Test", 64),
-    FULL_CAPABILITY("Full Capability", "Full Test", 96)
+    FULL_CAPABILITY("Text + JSON", "Text + JSON", 96)
 }
 
 data class ModelTestLogEntry(
@@ -146,6 +146,10 @@ class ModelHealthTester(private val repo: ArsuRepository) {
                     includeDeprecated = includeDeprecated,
                     maxBudget = maxBudget
                 )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                _progress.update { it.copy(isRunning = false, isPaused = false, lastSummary = "Test interrupted. Refresh and retry.") }
             } finally {
                 runningFlag.set(false)
                 activeJob = null
@@ -184,6 +188,13 @@ class ModelHealthTester(private val repo: ArsuRepository) {
             )
         }
         val ev = candidate.costEvidence
+        val clock = System.currentTimeMillis()
+        if (ev?.status == CostStatus.PAID || (!candidate.providerType.isCustom && ev != null &&
+                (ev.hasPaidExtrasRisk || ev.isExpired(clock) || clock - ev.checkedAtMillis !in -60000L..Constants.MAX_EVIDENCE_AGE_MS))) {
+            return@withContext recordAndReturn(candidate, mode, SingleModelTestOutcome(
+                candidate.providerId, candidate.modelId, ModelHealthStatus.PRICING_APPROVAL_REQUIRED,
+                null, null, "Refresh pricing or check billing first."))
+        }
         if (!candidate.providerType.isCustom) {
             if (ev == null) {
                 return@withContext recordAndReturn(
@@ -312,8 +323,8 @@ class ModelHealthTester(private val repo: ArsuRepository) {
                 finalLatency, firstToken, err.safeMessage
             )
             err.httpCode == 404 -> SingleModelTestOutcome(
-                candidate.providerId, candidate.modelId, ModelHealthStatus.DEPRECATED,
-                finalLatency, firstToken, "Model not found (404)."
+                candidate.providerId, candidate.modelId, ModelHealthStatus.FAILED,
+                finalLatency, firstToken, "404: check model ID and endpoint, then refresh."
             )
             err.kind == ApiErrorKind.RATE_LIMITED_429 -> SingleModelTestOutcome(
                 candidate.providerId, candidate.modelId, ModelHealthStatus.RATE_LIMITED,
@@ -352,6 +363,7 @@ class ModelHealthTester(private val repo: ArsuRepository) {
                 supportsTools = candidate.capabilities.supportsToolCalling
             )
             if (outcome.healthStatus == ModelHealthStatus.WORKING && !candidate.isHidden) {
+                repo.preferTestedKey(candidate)
                 repo.db.modelDao().setInMyModels(candidate.providerId, candidate.modelId, true)
             } else if (outcome.healthStatus == ModelHealthStatus.DEPRECATED ||
                 outcome.healthStatus == ModelHealthStatus.FAILED ||
@@ -397,7 +409,7 @@ class ModelHealthTester(private val repo: ArsuRepository) {
                     it.capabilities.isChatCompatible && !it.isRetired &&
                     (includeDeprecated || it.healthStatus != ModelHealthStatus.DEPRECATED)
             }
-            .distinctBy { it.providerId to it.modelId }
+            .distinctBy { Triple(it.providerId, it.modelId, it.credentialId) }
             .sortedBy {
                 when (it.healthStatus) {
                     ModelHealthStatus.NOT_TESTED -> 0
@@ -406,7 +418,10 @@ class ModelHealthTester(private val repo: ArsuRepository) {
                     else -> 3
                 }
             }
-        val unique = if (maxBudget != null && maxBudget > 0) filtered.take(maxBudget) else filtered
+        val groups = filtered.groupBy { it.providerId to it.modelId }
+        val order = groups.values.map { it.first() }.groupBy { it.providerId }.values
+            .flatMap { list -> list.mapIndexed { i, route -> i to route } }.sortedBy { it.first }.map { it.second }
+        val unique = if (maxBudget != null && maxBudget > 0) order.take(maxBudget) else order
 
         if (unique.isEmpty()) {
             _progress.value = ModelTestProgress(isRunning = false, mode = mode, lastSummary = "No eligible chat models to test.")
@@ -420,7 +435,8 @@ class ModelHealthTester(private val repo: ArsuRepository) {
         var failed = 0
         var latencySum = 0L
         var latencyCount = 0
-        val pausedProviders = mutableSetOf<String>()
+        val pausedQuotas = mutableSetOf<String>()
+        val invalidKeys = mutableSetOf<String>()
 
         _progress.value = ModelTestProgress(
             isRunning = true,
@@ -432,13 +448,28 @@ class ModelHealthTester(private val repo: ArsuRepository) {
             if (cancelled) break
             while (paused && !cancelled) delay(250)
             if (cancelled) break
-            if (c.providerId in pausedProviders) continue
+
 
             _progress.update {
                 it.copy(currentProvider = c.providerName, currentModelId = c.modelId, testedCount = tested)
             }
 
-            val outcome = testSingleCandidate(c, allowUnapprovedLimitedFree = allowUnapprovedLimitedFree, mode = mode)
+            var result: SingleModelTestOutcome? = null
+            for (route in groups.getValue(c.providerId to c.modelId)) {
+                if (cancelled) break
+                if (route.credentialId in invalidKeys || route.quotaGroup in pausedQuotas ||
+                    (route.cooldownUntilMillis ?: 0L) > System.currentTimeMillis()) continue
+                val probe = testSingleCandidate(route, allowUnapprovedLimitedFree, mode)
+                result = probe
+                when (probe.healthStatus) {
+                    ModelHealthStatus.INVALID_CREDENTIALS -> invalidKeys.add(route.credentialId)
+                    ModelHealthStatus.RATE_LIMITED -> pausedQuotas.add(route.quotaGroup)
+                    ModelHealthStatus.ACCESS_DENIED, ModelHealthStatus.FAILED -> Unit
+                    else -> break
+                }
+                if (probe.pauseNetworkAll) break
+            }
+            val outcome = result ?: continue
             tested++
             outcome.latencyMs?.let {
                 if (outcome.healthStatus == ModelHealthStatus.WORKING) {
@@ -454,9 +485,7 @@ class ModelHealthTester(private val repo: ArsuRepository) {
                 ModelHealthStatus.ACCESS_DENIED, ModelHealthStatus.INVALID_CREDENTIALS -> failed++
                 else -> {}
             }
-            if (outcome.pauseProviderQueue) {
-                pausedProviders.add(c.providerId)
-            }
+
             _progress.update {
                 it.copy(
                     testedCount = tested,
@@ -481,7 +510,7 @@ class ModelHealthTester(private val repo: ArsuRepository) {
             it.copy(
                 isRunning = false,
                 isPaused = false,
-                lastSummary = "Done $tested/${unique.size} · Working: $working · Rate-limited: $rateLimited · Unavail: $unavailable · Failed: $failed$avgStr"
+                lastSummary = "Tested $tested/${unique.size} · Skipped ${unique.size - tested} · Working: $working · Rate-limited: $rateLimited · Unavail: $unavailable · Failed: $failed$avgStr"
             )
         }
     }

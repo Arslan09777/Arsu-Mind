@@ -572,6 +572,9 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
         val failed = AgentExecutor(container.fileManager).execute(plan, draft, chat, message) { ext ->
             _uiState.update { it.copy(turnState = TurnState.STREAMING, statusNotice = if (hl) "$ext ban raha hai…" else "Creating $ext…") }
         }
+        if (failed.isNotEmpty() && failed.size == plan.formats.distinct().size) {
+            throw java.io.IOException("Could not create " + failed.joinToString())
+        }
         val notice = if (failed.isEmpty()) "" else if (hl)
             "\n\nSave nahi hua · ${failed.joinToString()}. Data aur storage check karo."
             else "\n\nCould not save ${failed.joinToString()}. Check the data and available storage."
@@ -625,7 +628,7 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
                     val source = previous?.content.orEmpty()
                     val calculation = if (plan.kind == "assistant") ChatAgent.localCalculation(text) else null
                     val local = calculation?.let { ChatAgent.Draft(if (hl) "Hisaab" else "Calculation", it) }
-                        ?: ChatAgent.sampleBill(plan, hl) ?: if (
+                        ?: ChatAgent.localSample(plan, hl) ?: if (
                         plan.reuse && source.startsWith("# ") && source.contains('\n') &&
                         previous != null && container.fileManager.watchFiles(previous.chatId).first().any { it.messageId == previous.id }
                     ) ChatAgent.Draft(source.substringBefore('\n').removePrefix("# ").take(80),
@@ -1029,10 +1032,16 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
                         }
                     }
 
+                    val parsed = if (plan != null && attemptFailed == null && !stoppedByUser) {
+                        withContext(Dispatchers.Default) {
+                            runCatching { ChatAgent.decode(plan, buffer.toString(), hl) }.getOrNull()
+                        }
+                    } else null
+                    val badResponse = buffer.isBlank() || (plan != null && parsed == null)
                     // Record attempt stats (metadata only — NEVER store prompt text in attempts!)
                     val attemptStatus = when {
                         stoppedByUser -> "CANCELLED"
-                        attemptFailed != null -> "FAILED"
+                        attemptFailed != null || badResponse -> "FAILED"
                         else -> "SUCCESS"
                     }
                     if (!candidate.providerType.isFake) {
@@ -1045,7 +1054,7 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
                                 quotaGroup = candidate.quotaGroup,
                                 route = candidate.baseUrl,
                                 status = attemptStatus,
-                                errorKind = attemptFailed?.kind?.name,
+                                errorKind = attemptFailed?.kind?.name ?: if (badResponse) "INVALID_OUTPUT" else null,
                                 startedAtMillis = System.currentTimeMillis(),
                                 latencyMs = finalLatency,
                                 firstTokenMs = finalFirstToken,
@@ -1073,29 +1082,21 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
                     val err = attemptFailed
                     if (err == null) {
                         val content = buffer.toString()
-                        if (content.isBlank()) {
-                            lastErrorMsg = "Provider returned an empty response."
-                            currentAssistantMsg = currentAssistantMsg.copy(
-                                content = "",
-                                state = TurnState.INTERRUPTED.name,
-                                errorSummary = lastErrorMsg,
-                                latencyMs = finalLatency,
-                                firstTokenMs = finalFirstToken
-                            )
-                            assistantMsg = currentAssistantMsg
-                            saveMessage(resolvedChatId, currentAssistantMsg, ephemeral)
+                        if (badResponse) {
+                            lastErrorMsg = if (plan != null) {
+                                if (hl) "Sahi tool data nahi mila. Model badlein ya retry karein."
+                                else "Invalid tool response. Retry or choose another model."
+                            } else "Provider returned an empty response."
+                            lastError = null
+                            if (isAuto) continue
                             break
                         }
                         val output = if (plan == null) content else {
-                            val reply = withContext(Dispatchers.Default) {
-                                runCatching { ChatAgent.decode(plan, content, hl) }.getOrNull()
-                            }
-                            when (reply) {
+                            when (val reply = requireNotNull(parsed)) {
                                 is ChatAgent.Reply.Answer -> reply.text
                                 is ChatAgent.Reply.Ready -> generate(plan, reply.draft, resolvedChatId, assistantMsgId, hl)
                                 is ChatAgent.Reply.Ask -> ChatAgent.question(plan, reply.question, hl)
-                                null -> if (hl) "Model se sahi file data nahi mila. Retry karo ya ARSU Tools se banao."
-                                    else "The model returned invalid document data. Retry or use ARSU Tools."
+
                             }
                         }
                         currentAssistantMsg = currentAssistantMsg.copy(
@@ -1197,7 +1198,7 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
                 throw e
             } catch (e: Exception) {
                 val norm = ErrorNormalizer.fromException(e)
-                val summary = formatErrorSummary(norm)
+                val summary = if (e is java.io.IOException && e.message?.startsWith("Could not create ") == true) e.message.orEmpty() else formatErrorSummary(norm)
                 repo?.logDiagnostic("chat", "${norm.kind}: ${norm.safeMessage}")
                 val targetChatId = chatId
                 val targetMsg = assistantMsg
