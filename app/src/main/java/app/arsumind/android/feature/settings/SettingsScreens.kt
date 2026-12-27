@@ -261,6 +261,96 @@ fun SettingsScreen(
                 }
             }
 
+            // Web Search & Research
+            SettingsCard(title = "Web Search & Research") {
+                val wsSettings = container.webSearchSettings
+                val wsCfg by wsSettings.config.collectAsState()
+                var tavilyInput by remember { mutableStateOf("") }
+                var braveInput by remember { mutableStateOf("") }
+                var serperInput by remember { mutableStateOf("") }
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        "Default uses DuckDuckGo (no key needed). Optional keys are encrypted in Android Keystore.",
+                        style = ArsuType.metadata,
+                        color = colors.secondaryText
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("Read top webpage content", style = ArsuType.messageBody, color = colors.primaryText)
+                        Switch(
+                            checked = wsCfg.readPagesEnabled,
+                            onCheckedChange = { wsSettings.setReadPagesEnabled(it) }
+                        )
+                    }
+                    Text("Preferred provider", style = ArsuType.metadata, color = colors.secondaryText)
+                    androidx.compose.foundation.lazy.LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        items(app.arsumind.android.core.tools.SearchProvider.entries.size) { idx ->
+                            val p = app.arsumind.android.core.tools.SearchProvider.entries[idx]
+                            val selected = wsCfg.preferredProvider == p
+                            androidx.compose.material3.FilterChip(
+                                selected = selected,
+                                onClick = { wsSettings.setPreferredProvider(p) },
+                                label = { Text(p.label, maxLines = 1) }
+                            )
+                        }
+                    }
+                    OutlinedTextField(
+                        value = tavilyInput,
+                        onValueChange = { tavilyInput = it },
+                        label = { Text(if (wsCfg.hasTavilyKey) "Tavily API key (Saved)" else "Tavily API key (Optional)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                        visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
+                        trailingIcon = {
+                            TextButton(onClick = {
+                                if (tavilyInput.isNotBlank()) {
+                                    wsSettings.saveApiKey(app.arsumind.android.core.tools.SearchProvider.TAVILY, tavilyInput)
+                                    tavilyInput = ""
+                                    scope.launch { snackbar.showSnackbar("Tavily key saved securely") }
+                                }
+                            }) { Text("Save") }
+                        }
+                    )
+                    OutlinedTextField(
+                        value = braveInput,
+                        onValueChange = { braveInput = it },
+                        label = { Text(if (wsCfg.hasBraveKey) "Brave API key (Saved)" else "Brave API key (Optional)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                        visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
+                        trailingIcon = {
+                            TextButton(onClick = {
+                                if (braveInput.isNotBlank()) {
+                                    wsSettings.saveApiKey(app.arsumind.android.core.tools.SearchProvider.BRAVE, braveInput)
+                                    braveInput = ""
+                                    scope.launch { snackbar.showSnackbar("Brave key saved securely") }
+                                }
+                            }) { Text("Save") }
+                        }
+                    )
+                    OutlinedTextField(
+                        value = serperInput,
+                        onValueChange = { serperInput = it },
+                        label = { Text(if (wsCfg.hasSerperKey) "Serper API key (Saved)" else "Serper API key (Optional)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                        visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
+                        trailingIcon = {
+                            TextButton(onClick = {
+                                if (serperInput.isNotBlank()) {
+                                    wsSettings.saveApiKey(app.arsumind.android.core.tools.SearchProvider.SERPER, serperInput)
+                                    serperInput = ""
+                                    scope.launch { snackbar.showSnackbar("Serper key saved securely") }
+                                }
+                            }) { Text("Save") }
+                        }
+                    )
+                }
+            }
+
             // Storage & Diagnostics
             SettingsCard(title = s.settingStorage) {
                 val encBytes = remember { container.attachmentStore.totalEncryptedBytes() }

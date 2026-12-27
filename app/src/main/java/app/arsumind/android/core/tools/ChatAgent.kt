@@ -18,30 +18,36 @@ object ChatAgent {
         data class Answer(val text: String) : Reply
     }
 
-    private val format = Regex("""(?i)\b(pdf|word(?: document)?|docx|excel|spreadsheet|xlsx|csv|pptx?|slides|presentation|sheet)\b|पीडीएफ|एक्सेल""")
+    private val format = Regex("""(?i)\b(pdf|word(?: document)?|docx|excel|spreadsheets?|xlsx|csv|pptx?|power ?point|slides?|presentations?|deck|sheet)\b|पीडीएफ|एक्सेल|पीपीटी|प्रेजेंटेशन|स्लाइड""")
     private val bill = Regex("""(?i)\b(invoices?|quotations?|bills?|receipts?)\b|इनवॉइस|बिल""")
     private val create = Regex("""(?i)\b(make|generate|draft|prepare|create|convert|export|save|send|download|bana\w*|bna\w*|karo|kro|kar do|kr do|de do|chahiye|nikalo|update|edit|add|change)\b|बना|कर दो|चाहिए""")
     private val sample = Regex("""(?i)\b(test|sample|demo|example|dummy)\b|सैंपल|टेस्ट""")
-    private val advice = Regex("""(?i)\b(how|explain|kaise|tutorial|difference|kya hai|what is|why|html|code|don't|do not|mat|nahi|cancel|stop)\b|कैसे|मत बन""")
+    private val hardBlock = Regex("""(?i)\b(html|code|don't|do not|mat|nahi|nahin|cancel|stop)\b|मत बन""")
+    private val advice = Regex("""(?i)\b(how|explain|kaise|tutorial|difference|kya hai|what is|why|html|code|don't|do not|mat|nahi|nahin|cancel|stop)\b|कैसे|मत बन""")
     private val follow = Regex("""(?i)\b(ok|okay|yes|haan|han|isko|isi|same|this|that|isse|isme|ismein|previous|bana do|update|edit|change|add|kar do)\b|इसी|इसको|ठीक""")
     private val sheet = setOf(Format.CSV, Format.XLSX)
 
     private fun formats(text: String) = format.findAll(text).map {
-        when (it.value.lowercase()) {
+        when (val v = it.value.lowercase().replace(" ", "")) {
             "pdf", "पीडीएफ" -> Format.PDF
             "csv" -> Format.CSV
-            "word", "word document", "docx" -> Format.DOCX
-            "ppt", "pptx", "slides", "presentation" -> Format.PPTX
-            else -> Format.XLSX
+            "word", "worddocument", "docx" -> Format.DOCX
+            "ppt", "pptx", "powerpoint", "slide", "slides", "presentation", "presentations", "deck",
+            "पीपीटी", "प्रेजेंटेशन", "स्लाइड" -> Format.PPTX
+            else -> if (v.startsWith("ppt") || v.startsWith("slide") || v.startsWith("present")) Format.PPTX else Format.XLSX
         }
     }.distinct().toList()
 
     /** Only consult nearby user messages from the active branch. Never infer permission from a model reply. */
     fun plan(input: String, previous: List<String>, image: Boolean): Plan? {
         val text = input.trim()
-        if (text.isBlank() || advice.containsMatchIn(text)) return null
+        if (text.isBlank() || hardBlock.containsMatchIn(text)) return null
         if (Regex("""(?i)\b(word count|one word|single word|password|meaning of|word meaning|test case)\b""").containsMatchIn(text)) return null
         val direct = formats(text)
+        // Soft question words (how/why/what is) inside a topic like "make a ppt about how to save earth"
+        // must NOT block an explicit creation request that names a document format.
+        val isExplicitCreate = direct.isNotEmpty() && create.containsMatchIn(text) && !text.trimEnd().endsWith("?")
+        if (!isExplicitCreate && advice.containsMatchIn(text)) return null
         val ref = follow.containsMatchIn(text) || sample.containsMatchIn(text)
         val prev = if (ref || direct.isEmpty() && bill.containsMatchIn(text))
             previous.takeLast(4).asReversed().takeWhile { !advice.containsMatchIn(it) }
@@ -98,7 +104,8 @@ object ChatAgent {
         if (explicit && direct == null && !advice.containsMatchIn(input) && !last.orEmpty().startsWith("Details ")) {
             return Plan(emptyList(), "assistant", false, false)
         }
-        if (advice.containsMatchIn(input)) return null
+        val isExplicitDocCreate = direct != null && create.containsMatchIn(input) && !input.trimEnd().endsWith("?")
+        if (!isExplicitDocCreate && advice.containsMatchIn(input)) return null
         val question = last.orEmpty().take(110).substringBefore('\n')
         if (question.startsWith("Details needed · ") || question.startsWith("Details chahiye · ")) {
             val fields = question.split(" · ")
@@ -209,12 +216,18 @@ object ChatAgent {
                 """{"tool":"bill","seller":"...","client":"...","number":"...","date":"...","items":[["Item","2","30.50"]],"gst":"0"}"""
             plan.formats.any { it in sheet } ->
                 """{"tool":"table","title":"...","headers":["Item","Qty","Price"],"rows":[["Shirt","2","500"]]}"""
+            plan.formats.contains(Format.PPTX) ->
+                """{"tool":"document","title":"Presentation Title","body":"## Slide 1: Title\n- Bullet 1\n- Bullet 2\n\n## Slide 2: Next Topic\n- Point A\n- Point B"}"""
             else -> """{"tool":"document","title":"...","body":"Markdown text with headings and tables"}"""
         }
+        val extraHint = if (plan.formats.contains(Format.PPTX)) {
+            "Use '## Slide N: Heading' for each slide with 3-5 concise bullet points per slide. Match the requested slide count."
+        } else ""
         return """
             
             ARSU Mind will generate the actual ${plan.formats.joinToString()} file(s) locally.
             Prepare a ${plan.kind} using the user's facts. Return ONE JSON object only. Schema: $call
+            $extraHint
             Example values are placeholders. Use synthetic facts only for an explicit sample.
             If essential information is missing, return {"tool":"ask","question":"one short clarification"}.
             Preserve every source column and row, leading zeros and units. Use plain decimal strings for bill quantities and rates.
@@ -231,10 +244,46 @@ object ChatAgent {
         it.content.trim().also { s -> require(s.length <= 1500 && s.none { c -> c in "|\r\n" }) }
     }
 
+    private fun extractJsonObject(raw: String): String? {
+        val fenced = Regex("""```(?:json)?\s*(\{[\s\S]*?\})\s*```""", RegexOption.IGNORE_CASE).find(raw)
+        if (fenced != null) return fenced.groupValues[1].trim()
+        val start = raw.indexOf('{')
+        if (start < 0) return null
+        var depth = 0
+        var inString = false
+        var escape = false
+        for (i in start until raw.length) {
+            val c = raw[i]
+            if (escape) {
+                escape = false
+                continue
+            }
+            if (c == '\\' && inString) {
+                escape = true
+                continue
+            }
+            if (c == '"') {
+                inString = !inString
+                continue
+            }
+            if (!inString) {
+                if (c == '{') depth++
+                else if (c == '}') {
+                    depth--
+                    if (depth == 0) return raw.substring(start, i + 1)
+                }
+            }
+        }
+        return null
+    }
+
     fun decode(plan: Plan, raw: String, hl: Boolean): Reply {
         require(raw.length in 1..150000)
-        val input = raw.trim()
-        val payload = if (input.startsWith("~~~") || input.startsWith("\u0060\u0060\u0060"))
+        // Strip <think>...</think> blocks emitted by reasoning models before parsing.
+        val cleaned = raw.replace(Regex("""(?is)<think>.*?</think>"""), "").trim()
+        val input = cleaned.ifBlank { raw.trim() }
+        val extractedJson = extractJsonObject(input)
+        val payload = extractedJson ?: if (input.startsWith("~~~") || input.startsWith("\u0060\u0060\u0060"))
             input.substringAfter('\n').substringBeforeLast('\n').trim() else input
         require(!Regex("""(?i)<!doctype|<html|<script|<body|<style""").containsMatchIn(payload))
         // Older models sometimes return a usable table instead of a function envelope.
@@ -242,7 +291,18 @@ object ChatAgent {
             plan.formats.any { it in sheet } && payload.length <= 50000 &&
             payload.lines().all { it.isBlank() || it.trim().startsWith("#") || '|' in it } &&
             DocumentLayout.parse(payload).any { it is DocumentLayout.Table && it.rows.size > 1 && it.rows.first().size <= 40 }
-        ) return Reply.Ready(Draft(DocumentLayout.title(payload), payload))
+        ) return Reply.Ready(Draft(DocumentLayout.title(payload).take(80), payload))
+        // If model skipped JSON envelope completely for a PPTX/DOCX/PDF document and produced usable Markdown,
+        // convert it directly into the requested file instead of failing!
+        if (!payload.startsWith("{") && plan.kind == "document" &&
+            plan.formats.isNotEmpty() && plan.formats.none { it in sheet } &&
+            payload.length >= 24 && !isIncomplete(payload)
+        ) {
+            val mdTitle = DocumentLayout.title(payload).ifBlank {
+                if (plan.formats.contains(Format.PPTX)) "Presentation" else "Document"
+            }.replace('\n', ' ').replace('\r', ' ').take(80)
+            return Reply.Ready(Draft(mdTitle, payload))
+        }
         val obj = Json.parseToJsonElement(payload).jsonObject
         val tool = obj.field("tool")
         if (tool == "ask") return Reply.Ask(obj.field("question", 500))
@@ -275,11 +335,13 @@ object ChatAgent {
                         appendLine(values.joinToString(" | ", "| ", " |"))
                     }
                 }
-                Draft(obj.field("title",80), body)
+                val safeTitle = obj.field("title", 200).replace('\n', ' ').replace('\r', ' ').take(80)
+                Draft(safeTitle, body)
             }
             else -> {
                 require(tool == "document")
-                Draft(obj.field("title",80), obj.field("body", 120000))
+                val safeTitle = obj.field("title", 200).replace('\n', ' ').replace('\r', ' ').take(80)
+                Draft(safeTitle, obj.field("body", 120000))
             }
         }
         require(draft.title.none { it in "\r\n" } && draft.body.isNotBlank() && !isIncomplete(draft.body))

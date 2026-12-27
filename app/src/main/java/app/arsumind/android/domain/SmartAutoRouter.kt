@@ -112,11 +112,11 @@ object SmartAutoRouter {
     private fun scoreSpeed(avgFirstTokenMs: Double?): Int {
         if (avgFirstTokenMs == null) return 8
         return when {
-            avgFirstTokenMs <= 800 -> 15
-            avgFirstTokenMs <= 1500 -> 12
-            avgFirstTokenMs <= 3000 -> 9
+            avgFirstTokenMs <= 700 -> 20
+            avgFirstTokenMs <= 1400 -> 16
+            avgFirstTokenMs <= 2800 -> 11
             avgFirstTokenMs <= 6000 -> 5
-            else -> 2
+            else -> 1
         }
     }
 

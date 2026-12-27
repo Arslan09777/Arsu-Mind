@@ -54,6 +54,8 @@ class AppContainer(context: Context) {
     }
 
     val fileManager = app.arsumind.android.core.tools.FileGenerationManager(appContext, database)
+    val webSearchSettings = app.arsumind.android.core.tools.WebSearchSettings(appContext, vault)
+    val webSearchEngine = app.arsumind.android.core.tools.WebSearchEngine(httpClient)
 
     private val _modelAccessPolicy = MutableStateFlow(app.arsumind.android.domain.ModelAccessPolicy())
     val modelAccessPolicy: StateFlow<app.arsumind.android.domain.ModelAccessPolicy> = _modelAccessPolicy.asStateFlow()

@@ -374,6 +374,25 @@ fun ChatScreen(
                         onClick = { viewModel.toggleAgent() }
                     )
                 }
+                if (!state.isOfflineDemo) {
+                    val wsMode = state.webSearchMode
+                    val wsLabel = when (wsMode) {
+                        app.arsumind.android.core.tools.WebSearchMode.AUTO -> "Web: Auto"
+                        app.arsumind.android.core.tools.WebSearchMode.ON -> "Web: ON"
+                        app.arsumind.android.core.tools.WebSearchMode.OFF -> "Web: OFF"
+                    }
+                    val wsTint = when (wsMode) {
+                        app.arsumind.android.core.tools.WebSearchMode.ON -> colors.freeSuccess
+                        app.arsumind.android.core.tools.WebSearchMode.AUTO -> colors.cyanFocus
+                        app.arsumind.android.core.tools.WebSearchMode.OFF -> colors.secondaryText
+                    }
+                    StatusPill(
+                        label = wsLabel,
+                        icon = Icons.Rounded.Search,
+                        tint = wsTint,
+                        onClick = { viewModel.cycleWebSearchMode() }
+                    )
+                }
                 if (state.isOfflineDemo) {
                     StatusPill(
                         label = s.offlineDemoLabel,
@@ -429,7 +448,11 @@ fun ChatScreen(
                         contentPadding = PaddingValues(horizontal = ArsuSpacing.horizontalMargin, vertical = 12.dp),
                         verticalArrangement = Arrangement.spacedBy(16.dp)
                     ) {
-                        items(state.messages, key = { it.id }) { msg ->
+                        items(state.messages, key = { it.id }) { rawMsg ->
+                            val liveStreamText = state.streamingContent
+                            val msg = if (rawMsg.id == state.streamingMessageId && liveStreamText != null) {
+                                rawMsg.copy(content = liveStreamText, state = TurnState.STREAMING.name)
+                            } else rawMsg
                             val detectedHtml = remember(msg.id, msg.content, msg.state) {
                                 if (msg.role == MessageRole.ASSISTANT.name && msg.state != TurnState.STREAMING.name) {
                                     app.arsumind.android.core.export.HtmlBlockExtractor.detect(msg.content)
@@ -492,6 +515,26 @@ fun ChatScreen(
                                 onLinkClick = { url -> viewModel.requestOpenLink(url) },
                                 onCopiedCode = { scope.launch { snackbar.showSnackbar(s.copied) } }
                             )
+                            val citations = state.citationsByMessage[msg.id].orEmpty()
+                            if (citations.isNotEmpty()) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .horizontalScroll(rememberScrollState())
+                                        .padding(top = 6.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    citations.forEachIndexed { idx, src ->
+                                        val host = app.arsumind.android.core.tools.WebSearchEngine.hostOf(src.url)
+                                        StatusPill(
+                                            label = "[${idx + 1}] $host",
+                                            icon = Icons.Rounded.Search,
+                                            tint = colors.cyanFocus,
+                                            onClick = { viewModel.requestOpenLink(src.url) }
+                                        )
+                                    }
+                                }
+                            }
                             if (autoConverting) {
                                 Text(
                                     text = if (hl) "HTML se PDF automatically ban rahi hai..." else "Converting HTML to PDF automatically...",

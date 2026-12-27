@@ -84,7 +84,11 @@ data class ChatUiState(
     val showModelPicker: Boolean = false,
     val showPricingSheet: Boolean = false,
     val toastMessage: String? = null,
-    val lastOmittedContextCount: Int = 0
+    val lastOmittedContextCount: Int = 0,
+    val webSearchMode: app.arsumind.android.core.tools.WebSearchMode = app.arsumind.android.core.tools.WebSearchMode.AUTO,
+    val citationsByMessage: Map<String, List<app.arsumind.android.core.tools.WebSearchResult>> = emptyMap(),
+    val streamingMessageId: String? = null,
+    val streamingContent: String? = null
 )
 
 class ChatViewModel(private val container: AppContainer) : ViewModel() {
@@ -121,6 +125,8 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
     init {
         viewModelScope.launch {
             val prefs = container.preferencesStore.preferencesFlow.first()
+            val wsCfg = container.webSearchSettings.config.value
+            _uiState.update { it.copy(webSearchMode = wsCfg.defaultMode) }
             if (prefs.offlineDemoMode) {
                 startOfflineDemoChat()
             }
@@ -140,6 +146,17 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
 
     fun toggleAgent() {
         _uiState.update { if (it.isStreaming) it else it.copy(agentEnabled = !it.agentEnabled) }
+    }
+
+    fun cycleWebSearchMode() {
+        _uiState.update { state ->
+            if (state.isStreaming) state
+            else {
+                val next = state.webSearchMode.next()
+                container.webSearchSettings.setDefaultMode(next)
+                state.copy(webSearchMode = next)
+            }
+        }
     }
 
     fun clearToast() {
@@ -873,6 +890,70 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
                 }
                 val currentTurn = ChatTurnMessage(MessageRole.USER, text, attachments)
 
+                // Web Search & Research Pack (runs once per turn, strictly on Dispatchers.IO)
+                var webSearchContextBlock = ""
+                val wsMode = _uiState.value.webSearchMode
+                val shouldSearchWeb = plan == null &&
+                    !_uiState.value.isOfflineDemo &&
+                    (wsMode == app.arsumind.android.core.tools.WebSearchMode.ON ||
+                        (wsMode == app.arsumind.android.core.tools.WebSearchMode.AUTO &&
+                            app.arsumind.android.core.tools.WebSearchEngine.shouldAutoSearch(text)))
+                if (shouldSearchWeb && !stoppedByUser) {
+                    val wsCfg = container.webSearchSettings.config.value
+                    val query = app.arsumind.android.core.tools.WebSearchEngine.extractQuery(text)
+                    _uiState.update {
+                        it.copy(
+                            statusNotice = if (hl) "Web search chal raha hai…" else "Searching the web…"
+                        )
+                    }
+                    val searchResp = container.webSearchEngine.search(
+                        query = query,
+                        preferredProvider = wsCfg.preferredProvider,
+                        tavilyKey = container.webSearchSettings.readApiKey(app.arsumind.android.core.tools.SearchProvider.TAVILY),
+                        braveKey = container.webSearchSettings.readApiKey(app.arsumind.android.core.tools.SearchProvider.BRAVE),
+                        serperKey = container.webSearchSettings.readApiKey(app.arsumind.android.core.tools.SearchProvider.SERPER),
+                        maxResults = 5
+                    )
+                    if (searchResp.results.isNotEmpty() && !stoppedByUser) {
+                        val excerpts = linkedMapOf<String, String>()
+                        if (wsCfg.readPagesEnabled) {
+                            val urlsToRead = (app.arsumind.android.core.tools.WebSearchEngine.extractUrls(text, 2) +
+                                searchResp.results.take(2).map { it.url }).distinct().take(2)
+                            _uiState.update {
+                                it.copy(
+                                    statusNotice = if (hl) "${urlsToRead.size} sources padhe ja rahe hain…"
+                                    else "Reading ${urlsToRead.size} sources…"
+                                )
+                            }
+                            urlsToRead.forEach { u ->
+                                if (!stoppedByUser) {
+                                    container.webSearchEngine.readPageExcerpt(u, 1500)?.let { ex ->
+                                        excerpts[u] = ex
+                                    }
+                                }
+                            }
+                        }
+                        webSearchContextBlock = app.arsumind.android.core.tools.WebSearchEngine.buildSearchContextBlock(
+                            response = searchResp,
+                            pageExcerpts = excerpts
+                        )
+                        _uiState.update { st ->
+                            st.copy(
+                                citationsByMessage = st.citationsByMessage + (assistantMsgId to searchResp.results),
+                                statusNotice = if (hl) "${searchResp.results.size} web sources mil gaye (${searchResp.providerUsed})"
+                                else "Found ${searchResp.results.size} web sources (${searchResp.providerUsed})"
+                            )
+                        }
+                    } else if (!searchResp.error.isNullOrBlank() && wsMode == app.arsumind.android.core.tools.WebSearchMode.ON) {
+                        _uiState.update {
+                            it.copy(
+                                statusNotice = if (hl) "Web search unavailable: ${searchResp.error}"
+                                else "Web search unavailable: ${searchResp.error}"
+                            )
+                        }
+                    }
+                }
+
                 val visited = mutableSetOf<String>()
                 var attemptCount = 0
                 var succeeded = false
@@ -914,9 +995,10 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
                         key
                     }
 
+                    val baseSystem = language.replyInstruction + (plan?.let { ChatAgent.prompt(it) }
+                        ?: app.arsumind.android.core.export.DocumentBrief.instructions(text))
                     val budgeted = ContextBudgeter.fit(
-                        systemPrompt = language.replyInstruction + (plan?.let { ChatAgent.prompt(it) }
-                            ?: app.arsumind.android.core.export.DocumentBrief.instructions(text)),
+                        systemPrompt = if (webSearchContextBlock.isBlank()) baseSystem else "$baseSystem\n\n$webSearchContextBlock",
                         historyTurns = historyTurns,
                         currentUserTurn = currentTurn,
                         modelContextLimit = candidate.contextLimit,
@@ -990,15 +1072,27 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
                                 hasEmittedOutput = true
                                 buffer.append(evt.text)
                                 val t = System.currentTimeMillis()
-                                val interval = if (buffer.length > 4000) 250L else 145L
-                                if (plan == null && t - lastFlushMs >= interval) {
+                                val interval = if (buffer.length > 6000) 60L else 35L
+                                if (t - lastFlushMs >= interval) {
                                     lastFlushMs = t
-                                    currentAssistantMsg = currentAssistantMsg.copy(
-                                        content = if (plan == null) buffer.toString() else "",
-                                        state = TurnState.STREAMING.name
-                                    )
-                                    assistantMsg = currentAssistantMsg
-                                    saveMessage(resolvedChatId, currentAssistantMsg, ephemeral)
+                                    if (plan == null) {
+                                        val liveText = buffer.toString()
+                                        _uiState.update {
+                                            it.copy(
+                                                turnState = TurnState.STREAMING,
+                                                streamingMessageId = assistantMsgId,
+                                                streamingContent = liveText
+                                            )
+                                        }
+                                    } else {
+                                        _uiState.update {
+                                            it.copy(
+                                                turnState = TurnState.STREAMING,
+                                                statusNotice = if (hl) "Agent likh raha hai… (${buffer.length} chars)"
+                                                else "Agent writing… (${buffer.length} chars)"
+                                            )
+                                        }
+                                    }
                                 }
                             }
                             is StreamEvent.Usage -> {
@@ -1030,6 +1124,11 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
                                 attemptFailed = evt.error
                             }
                         }
+                    }
+
+                    // Flush final in-memory text overlay off once stream finishes (DB write happens right below).
+                    if (_uiState.value.streamingMessageId == assistantMsgId) {
+                        _uiState.update { it.copy(streamingMessageId = null, streamingContent = null) }
                     }
 
                     val parsed = if (plan != null && attemptFailed == null && !stoppedByUser) {
