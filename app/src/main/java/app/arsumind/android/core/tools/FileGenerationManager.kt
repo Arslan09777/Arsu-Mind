@@ -101,20 +101,10 @@ class FileGenerationManager(
         addGstPercent: Double? = null,
         parentFile: GeneratedFileEntity? = null
     ): Result<GeneratedFileEntity> = withContext(Dispatchers.IO) {
-        val tables = DocumentExporter.extractMarkdownTables(markdown)
-        val rows = if (tables.isNotEmpty()) {
-            tables.first()
-        } else {
-            val lines = markdown.lines().map { it.trim() }.filter { it.isNotEmpty() }
-            listOf(listOf("Line", "Content")) + lines.mapIndexed { i, l -> listOf((i + 1).toString(), l) }
+        runCatching {
+            val wb = app.arsumind.android.core.export.DocumentLayout.workbook(title, markdown, addGstPercent)
+            saveXlsxFromWorkbook(title, wb, chatId, messageId, parentFile).getOrThrow()
         }
-        val wb = XlsxGenerator.buildFromTableRows(
-            sheetName = title.take(24).ifBlank { "Sheet1" },
-            tableRows = rows,
-            addTotalRow = true,
-            addGstPercent = addGstPercent
-        )
-        saveXlsxFromWorkbook(title, wb, chatId, messageId, parentFile)
     }
 
     suspend fun saveCsvFromMarkdown(
@@ -153,14 +143,11 @@ class FileGenerationManager(
         messageId: String? = null
     ): Result<GeneratedFileEntity> = withContext(Dispatchers.IO) {
         runCatching {
-            val shareUriRes = DocumentExporter.exportPdfToShareUri(context, title, markdown)
-            val uri = shareUriRes.getOrThrow()
             val id = UUID.randomUUID().toString()
             val fileName = "${sanitize(title).ifBlank { "ARSU_Report" }}.pdf"
             val target = File(rootDir, "${id.take(8)}_$fileName")
-            context.contentResolver.openInputStream(uri)?.use { input ->
-                target.outputStream().use { output -> input.copyTo(output) }
-            } ?: error("Unable to copy generated PDF.")
+            app.arsumind.android.core.export.ReportPdf().write(title, markdown, target)
+            require(target.length() > 0L)
             val now = System.currentTimeMillis()
             val entity = GeneratedFileEntity(
                 id = id,

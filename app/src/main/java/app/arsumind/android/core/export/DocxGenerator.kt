@@ -48,34 +48,14 @@ object DocxGenerator {
     private fun documentXml(title: String, markdown: String): String = buildString {
         append("""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>""")
         append("""<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>""")
-        append(paragraphXml(title, bold = true, sizeHalfPts = 36))
-        append(paragraphXml("Generated locally in ARSU Mind", colorHex = "64748B", sizeHalfPts = 18))
-
-        val lines = markdown.lines()
-        var i = 0
-        while (i < lines.size) {
-            val trimmed = lines[i].trim()
-            if (trimmed.contains('|') && trimmed.count { it == '|' } >= 2 &&
-                i + 1 < lines.size && lines[i + 1].trim().replace("|", "").replace("-", "").replace(":", "").isBlank()
-            ) {
-                val rows = mutableListOf<List<String>>()
-                rows.add(trimmed.trim('|').split('|').map { it.trim().replace("**", "") })
-                i += 2
-                while (i < lines.size && lines[i].trim().contains('|') && lines[i].trim().count { it == '|' } >= 2) {
-                    rows.add(lines[i].trim().trim('|').split('|').map { it.trim().replace("**", "") })
-                    i++
+        append(paragraphXml(title, bold = true, colorHex = "4338A0", sizeHalfPts = 44))
+        DocumentLayout.parse(markdown).forEachIndexed { index, block ->
+            when (block) {
+                is DocumentLayout.Table -> append(tableXml(block.rows))
+                is DocumentLayout.Paragraph -> if (index != 0 || block.value != title) {
+                    if (block.heading) append(paragraphXml(block.value, true, "4338A0", 28))
+                    else append(paragraphXml(block.value))
                 }
-                append(tableXml(rows))
-            } else if (trimmed.startsWith("#")) {
-                val clean = trimmed.trimStart('#', ' ')
-                append(paragraphXml(clean, bold = true, sizeHalfPts = 28))
-                i++
-            } else if (trimmed.isEmpty()) {
-                append(paragraphXml(""))
-                i++
-            } else {
-                append(paragraphXml(trimmed.replace("**", "").replace("`", "")))
-                i++
             }
         }
         append("""<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1080" w:right="1080" w:bottom="1080" w:left="1080"/></w:sectPr>""")
@@ -89,20 +69,22 @@ object DocxGenerator {
         sizeHalfPts: Int = 22
     ): String {
         val bTag = if (bold) "<w:b/>" else ""
-        return """<w:p><w:r><w:rPr>$bTag<w:color w:val="$colorHex"/><w:sz w:val="$sizeHalfPts"/></w:rPr><w:t xml:space="preserve">${xmlEsc(text)}</w:t></w:r></w:p>"""
+        return """<w:p><w:pPr><w:spacing w:before="60" w:after="100" w:line="290" w:lineRule="auto"/></w:pPr><w:r><w:rPr>$bTag<w:color w:val="$colorHex"/><w:sz w:val="$sizeHalfPts"/></w:rPr><w:t xml:space="preserve">${xmlEsc(text)}</w:t></w:r></w:p>"""
     }
 
     private fun tableXml(rows: List<List<String>>): String = buildString {
-        append("""<w:tbl><w:tblPr><w:tblBorders>""")
+        append("""<w:tbl><w:tblPr><w:tblW w:w="5000" w:type="pct"/><w:tblBorders>""")
         listOf("top", "left", "bottom", "right", "insideH", "insideV").forEach { side ->
             append("""<w:$side w:val="single" w:sz="4" w:color="CBD5E1"/>""")
         }
-        append("""</w:tblBorders></w:tblPr>""")
+        append("""</w:tblBorders><w:tblCellMar><w:left w:w="110" w:type="dxa"/><w:right w:w="110" w:type="dxa"/></w:tblCellMar></w:tblPr><w:tblGrid>""")
+        repeat(rows.first().size) { append("""<w:gridCol w:w="${9746 / rows.first().size}"/>""") }
+        append("</w:tblGrid>")
         rows.forEachIndexed { rIdx, row ->
-            append("""<w:tr>""")
+            append(if (rIdx == 0) "<w:tr><w:trPr><w:tblHeader/></w:trPr>" else "<w:tr>")
             row.forEach { cell ->
                 val isHeader = rIdx == 0
-                val shd = if (isHeader) """<w:tcPr><w:shd w:val="clear" w:color="auto" w:fill="1E2237"/></w:tcPr>""" else ""
+                val shd = if (isHeader) """<w:tcPr><w:shd w:val="clear" w:color="auto" w:fill="1E2237"/></w:tcPr>""" else if (rIdx % 2 == 1) """<w:tcPr><w:shd w:val="clear" w:fill="F1F4FA"/></w:tcPr>""" else ""
                 val textColor = if (isHeader) "F5F5FF" else "0F172A"
                 append("""<w:tc>$shd${paragraphXml(cell, bold = isHeader, colorHex = textColor, sizeHalfPts = 20)}</w:tc>""")
             }

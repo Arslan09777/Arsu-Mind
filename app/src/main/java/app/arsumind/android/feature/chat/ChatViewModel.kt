@@ -827,7 +827,7 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
                     }
 
                     val budgeted = ContextBudgeter.fit(
-                        systemPrompt = language.replyInstruction,
+                        systemPrompt = language.replyInstruction + app.arsumind.android.core.export.DocumentBrief.instructions(text),
                         historyTurns = historyTurns,
                         currentUserTurn = currentTurn,
                         modelContextLimit = candidate.contextLimit,
@@ -900,7 +900,7 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
                                 hasEmittedOutput = true
                                 buffer.append(evt.text)
                                 val t = System.currentTimeMillis()
-                                if (t - lastFlushMs >= 90L) {
+                                if (t - lastFlushMs >= if (buffer.length > 4000) 250L else 145L) {
                                     lastFlushMs = t
                                     currentAssistantMsg = currentAssistantMsg.copy(
                                         content = buffer.toString(),
