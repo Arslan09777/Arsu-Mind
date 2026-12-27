@@ -461,8 +461,8 @@ data class BackupManifest(
 
 object Constants {
     const val MAX_EVIDENCE_AGE_MS = 24L * 60L * 60L * 1000L // 24 hours
-    const val CONNECT_TIMEOUT_SEC = 15L
-    const val STREAM_IDLE_TIMEOUT_SEC = 60L
+    const val CONNECT_TIMEOUT_SEC = 30L
+    const val STREAM_IDLE_TIMEOUT_SEC = 120L
     const val MAX_ATTEMPTS_PER_TURN = 3
     const val MAX_IMAGE_BYTES = 8L * 1024L * 1024L // 8 MB safe cap
     const val TRASH_RETENTION_MS = 30L * 24L * 60L * 60L * 1000L // 30 days

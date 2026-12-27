@@ -14,9 +14,9 @@ class ModelTestingSystemTest {
     @Test
     fun testingModes_haveSafeOutputTokenLimits() {
         assertEquals(TestingMode.QUICK, TestingMode.entries.first())
-        assertTrue(TestingMode.QUICK.maxOutputTokens <= 32)
-        assertTrue(TestingMode.STANDARD.maxOutputTokens in 33..96)
-        assertTrue(TestingMode.FULL_CAPABILITY.maxOutputTokens in 64..128)
+        assertTrue(TestingMode.QUICK.maxOutputTokens in 64..160)
+        assertTrue(TestingMode.STANDARD.maxOutputTokens in 128..256)
+        assertTrue(TestingMode.FULL_CAPABILITY.maxOutputTokens in 192..320)
     }
 
     @Test

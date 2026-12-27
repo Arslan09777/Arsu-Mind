@@ -20,9 +20,9 @@ import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 
 enum class TestingMode(val labelEn: String, val labelHl: String, val maxOutputTokens: Int) {
-    QUICK("Quick Test", "Quick Test", 32),
-    STANDARD("Standard Test", "Standard Test", 64),
-    FULL_CAPABILITY("Text + JSON", "Text + JSON", 96)
+    QUICK("Quick Test", "Quick Test", 128),
+    STANDARD("Standard Test", "Standard Test", 192),
+    FULL_CAPABILITY("Text + JSON", "Text + JSON", 256)
 }
 
 data class ModelTestLogEntry(

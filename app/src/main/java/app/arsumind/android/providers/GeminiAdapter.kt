@@ -33,6 +33,7 @@ import java.util.concurrent.atomic.AtomicReference
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
@@ -212,6 +213,8 @@ class GeminiAdapter(
                 var firstTokenAt: Long? = null
                 var finishReason = "STOP"
                 var emittedFailure = false
+                var emittedAnyContent = false
+                val thoughtBuf = StringBuilder()
 
                 call.execute().use { resp ->
                     if (!resp.isSuccessful) {
@@ -263,10 +266,17 @@ class GeminiAdapter(
                                 }
                                 val parts = cand["content"]?.jsonObject?.get("parts")?.jsonArray
                                 parts?.forEach { p ->
-                                    val text = p.jsonObject["text"]?.jsonPrimitive?.contentOrNull
+                                    val pObj = p.jsonObject
+                                    val isThought = pObj["thought"]?.jsonPrimitive?.booleanOrNull == true
+                                    val text = pObj["text"]?.jsonPrimitive?.contentOrNull
                                     if (!text.isNullOrEmpty()) {
-                                        if (firstTokenAt == null) firstTokenAt = System.currentTimeMillis()
-                                        trySend(StreamEvent.Delta(text))
+                                        if (isThought) {
+                                            thoughtBuf.append(text)
+                                        } else {
+                                            emittedAnyContent = true
+                                            if (firstTokenAt == null) firstTokenAt = System.currentTimeMillis()
+                                            trySend(StreamEvent.Delta(text))
+                                        }
                                     }
                                 }
                             }
@@ -284,6 +294,18 @@ class GeminiAdapter(
                     )
 
                     if (!call.isCanceled() && isActive && !emittedFailure) {
+                        if (!emittedAnyContent) {
+                            val fallbackText = tryNonStreamingFallback(baseUrl, cleanModel, request, payload, callRef)
+                            if (!fallbackText.isNullOrBlank()) {
+                                emittedAnyContent = true
+                                if (firstTokenAt == null) firstTokenAt = System.currentTimeMillis()
+                                trySend(StreamEvent.Delta(fallbackText))
+                            } else if (thoughtBuf.isNotBlank()) {
+                                emittedAnyContent = true
+                                if (firstTokenAt == null) firstTokenAt = System.currentTimeMillis()
+                                trySend(StreamEvent.Delta(thoughtBuf.toString()))
+                            }
+                        }
                         val now = System.currentTimeMillis()
                         trySend(
                             StreamEvent.Finish(
@@ -313,6 +335,45 @@ class GeminiAdapter(
             worker.cancel()
         }
     }.buffer(Channel.UNLIMITED).flowOn(Dispatchers.IO)
+
+    private fun tryNonStreamingFallback(
+        baseUrl: String,
+        cleanModel: String,
+        request: StreamChatRequest,
+        payload: JsonObject,
+        callRef: AtomicReference<Call?>
+    ): String? {
+        return runCatching {
+            val req = Request.Builder()
+                .url("$baseUrl/models/$cleanModel:generateContent")
+                .header("x-goog-api-key", request.apiKey)
+                .header("Content-Type", "application/json")
+                .post(payload.toString().toRequestBody(jsonMedia))
+                .build()
+            val call = client.newCall(req)
+            callRef.set(call)
+            activeCalls[request.attemptId] = call
+            call.execute().use { resp ->
+                if (!resp.isSuccessful) return@use null
+                val body = resp.body?.string().orEmpty()
+                if (body.isBlank()) return@use null
+                val root = runCatching { json.parseToJsonElement(body).jsonObject }.getOrNull()
+                    ?: return@use null
+                val parts = root["candidates"]?.jsonArray?.firstOrNull()?.jsonObject
+                    ?.get("content")?.jsonObject?.get("parts")?.jsonArray
+                    ?: return@use null
+                val nonThought = parts.mapNotNull { p ->
+                    val o = p.jsonObject
+                    if (o["thought"]?.jsonPrimitive?.booleanOrNull == true) null
+                    else o["text"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+                }.joinToString("")
+                if (nonThought.isNotBlank()) return@use nonThought
+                parts.mapNotNull { p ->
+                    p.jsonObject["text"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+                }.joinToString("").takeIf { it.isNotBlank() }
+            }
+        }.getOrNull()
+    }
 
     override fun cancel(attemptId: String) {
         activeCalls.remove(attemptId)?.cancel()

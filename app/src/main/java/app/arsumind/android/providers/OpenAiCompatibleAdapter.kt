@@ -602,6 +602,9 @@ class OpenAiCompatibleAdapter(
                 var finishReason = "stop"
                 var sawDone = false
                 var emittedFailure = false
+                var emittedAnyContent = false
+                var sawIncompleteEof = false
+                val reasoningBuf = StringBuilder()
 
                 call.execute().use { resp ->
                     if (!resp.isSuccessful) {
@@ -620,8 +623,7 @@ class OpenAiCompatibleAdapter(
 
                     val input = resp.body?.byteStream()
                     if (input == null) {
-                        emittedFailure = true
-                        trySend(StreamEvent.Failure(NormalizedApiError(ApiErrorKind.INCOMPLETE_STREAM, safeMessage = "Empty response body.")))
+                        sawIncompleteEof = true
                         return@use
                     }
 
@@ -670,8 +672,15 @@ class OpenAiCompatibleAdapter(
                                         return@parseStream false
                                     }
                                 }
-                                val deltaContent = choice["delta"]?.jsonObject?.get("content")?.jsonPrimitive?.contentOrNull
+                                val deltaObj = choice["delta"]?.jsonObject
+                                val deltaContent = deltaObj?.get("content")?.jsonPrimitive?.contentOrNull
+                                val deltaReasoning = deltaObj?.get("reasoning_content")?.jsonPrimitive?.contentOrNull
+                                    ?: deltaObj?.get("reasoning")?.jsonPrimitive?.contentOrNull
+                                if (!deltaReasoning.isNullOrEmpty()) {
+                                    reasoningBuf.append(deltaReasoning)
+                                }
                                 if (!deltaContent.isNullOrEmpty()) {
+                                    emittedAnyContent = true
                                     if (firstTokenAt == null) firstTokenAt = System.currentTimeMillis()
                                     trySend(StreamEvent.Delta(deltaContent))
                                 }
@@ -685,18 +694,39 @@ class OpenAiCompatibleAdapter(
                         },
                         onIncompleteEof = {
                             if (!sawDone && !emittedFailure && !call.isCanceled() && isActive) {
-                                emittedFailure = true
-                                trySend(
-                                    StreamEvent.Failure(
-                                        NormalizedApiError(
-                                            ApiErrorKind.INCOMPLETE_STREAM,
-                                            safeMessage = "Connection ended before completion marker."
-                                        )
-                                    )
-                                )
+                                sawIncompleteEof = true
                             }
                         }
                     )
+
+                    // If stream produced no answer content (or dropped before first token), try non-streaming fallback ONCE on same model.
+                    if (!call.isCanceled() && isActive && !emittedFailure && !emittedAnyContent) {
+                        val fallbackText = tryNonStreamingFallback(baseUrl, request, callRef)
+                        if (!fallbackText.isNullOrBlank()) {
+                            emittedAnyContent = true
+                            if (firstTokenAt == null) firstTokenAt = System.currentTimeMillis()
+                            trySend(StreamEvent.Delta(fallbackText))
+                            sawIncompleteEof = false
+                        } else if (reasoningBuf.isNotEmpty()) {
+                            // Last resort: reasoning model returned thinking text only (e.g., tight token limit).
+                            emittedAnyContent = true
+                            if (firstTokenAt == null) firstTokenAt = System.currentTimeMillis()
+                            trySend(StreamEvent.Delta(reasoningBuf.toString()))
+                            sawIncompleteEof = false
+                        }
+                    }
+
+                    if (sawIncompleteEof && !emittedFailure && !call.isCanceled() && isActive) {
+                        emittedFailure = true
+                        trySend(
+                            StreamEvent.Failure(
+                                NormalizedApiError(
+                                    ApiErrorKind.INCOMPLETE_STREAM,
+                                    safeMessage = "Connection ended before completion marker."
+                                )
+                            )
+                        )
+                    }
 
                     if (!call.isCanceled() && isActive && !emittedFailure) {
                         val now = System.currentTimeMillis()
@@ -729,6 +759,42 @@ class OpenAiCompatibleAdapter(
         }
     }.buffer(Channel.UNLIMITED).flowOn(Dispatchers.IO)
 
+    /** Safe non-streaming fallback for free NVIDIA NIM / OpenRouter routes that buffer or stall on SSE. */
+    private fun tryNonStreamingFallback(
+        baseUrl: String,
+        request: StreamChatRequest,
+        callRef: AtomicReference<Call?>
+    ): String? {
+        return runCatching {
+            val payload = buildChatPayload(request, stream = false)
+            val reqBuilder = Request.Builder()
+                .url("$baseUrl/chat/completions")
+                .header("Authorization", "Bearer ${request.apiKey}")
+                .header("Accept", "application/json")
+                .header("Content-Type", "application/json")
+                .post(payload.toString().toRequestBody(jsonMedia))
+            if (request.config.providerType == ProviderType.OPENROUTER) {
+                reqBuilder.header("X-Title", "ARSU Mind")
+            }
+            HostValidator.sanitizeCustomHeaders(request.config.customHeaders).forEach { (k, v) ->
+                reqBuilder.header(k, v)
+            }
+            val fallbackCall = client.newCall(reqBuilder.build())
+            callRef.set(fallbackCall)
+            activeCalls[request.attemptId] = fallbackCall
+            fallbackCall.execute().use { resp ->
+                if (!resp.isSuccessful) return@use null
+                val raw = resp.body?.string() ?: return@use null
+                val root = json.parseToJsonElement(raw).jsonObject
+                val msg = root["choices"]?.jsonArray?.firstOrNull()?.jsonObject?.get("message")?.jsonObject
+                    ?: return@use null
+                msg["content"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+                    ?: msg["reasoning_content"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+                    ?: msg["reasoning"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+            }
+        }.getOrNull()
+    }
+
     override fun cancel(attemptId: String) {
         activeCalls.remove(attemptId)?.cancel()
     }
@@ -756,12 +822,18 @@ class OpenAiCompatibleAdapter(
         }
     }
 
-    private fun buildChatPayload(request: StreamChatRequest): JsonObject = buildJsonObject {
+    private fun buildChatPayload(request: StreamChatRequest, stream: Boolean = true): JsonObject = buildJsonObject {
         // Explicit single model ID only. NEVER attach fallback arrays or paid routing flags!
         put("model", request.modelId)
-        put("stream", true)
+        put("stream", stream)
         put("max_tokens", request.maxOutputTokens)
-        put("temperature", request.temperature)
+        val lowerModel = request.modelId.lowercase()
+        val isFixedTempReasoning = lowerModel.contains("/o1") || lowerModel.startsWith("o1") ||
+            lowerModel.contains("/o3") || lowerModel.startsWith("o3") ||
+            lowerModel.contains("deepseek-r1") || lowerModel.contains("r1-")
+        if (!isFixedTempReasoning) {
+            put("temperature", request.temperature)
+        }
 
         val normalized = mutableListOf<ChatTurnMessage>()
         request.messages.forEach { msg ->
