@@ -1,9 +1,9 @@
 # ARSU Mind Release Binaries
 
-Latest release: **v1.4.0** (`versionCode 140`, branch `feat/v1.4.0`)
+Latest release: **v1.5.0** (`versionCode 150`, branch `feat/v1.5.0`)
 
-- Direct APK download: https://github.com/Arslan09777/Arsu-Mind/raw/refs/heads/releases/ARSU-Mind-v1.4.0.apk
-- SHA-256: `603e4eecb3892df259d3287d5b15e71c4886123a4f7b21c5aaf04d0207e364cf`
+- Direct APK download: https://github.com/Arslan09777/Arsu-Mind/raw/refs/heads/releases/ARSU-Mind-v1.5.0.apk
+- SHA-256: `5ba3d5f4de042773bccf5a7ad3bd76eb29964efae95ac13a8bd95139d6f2a151`
 - Package ID: `app.arsumind.android`
 - Signing cert SHA-256: `8107f93dba92277389483603476435c1c597bf705f2af2633fd5e97ca2c18705`
 
