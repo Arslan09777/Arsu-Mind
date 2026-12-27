@@ -45,6 +45,39 @@ class HtmlBlockExtractorTest {
     }
 
     @Test
+    fun detectsHtmFenceAndTruncatedHtml_autoClosingTags() {
+        val truncatedFromScreenshot = """
+            Main seedha PDF file bana kar nahi de sakta, lekin HTML copy kar lein.
+
+            ```htm
+            <!DOCTYPE html>
+            <html lang="en">
+            <head>
+            <meta charset="UTF-8">
+            <title>Healthy Morning Routines</title>
+            <style>
+            body { color: black; background: white; }
+            h1 { color: red; }
+            </style>
+            </head>
+            <body>
+            <h1>Healthy Morning Routines</h1>
+            <h2>Introduction</h2>
+        """.trimIndent()
+
+        val detected = HtmlBlockExtractor.detect(truncatedFromScreenshot)
+        assertNotNull("Must detect ```htm even when truncated without </html> or closing fence", detected)
+        assertEquals("Healthy Morning Routines", detected!!.title)
+        assertTrue(detected.wasTruncated)
+        assertTrue(detected.html.lowercase().contains("</body>"))
+        assertTrue(detected.html.lowercase().contains("</html>"))
+
+        val outside = HtmlBlockExtractor.textOutsideHtml(truncatedFromScreenshot)
+        assertTrue(outside.contains("Main seedha PDF"))
+        assertTrue(!outside.contains("<!DOCTYPE html>"))
+    }
+
+    @Test
     fun ignoresNormalMarkdownAndCodeSnippets() {
         assertNull(HtmlBlockExtractor.detect("Hello! How can I help you today?"))
         assertNull(HtmlBlockExtractor.detect("Use `<div>hello</div>` inside your layout."))

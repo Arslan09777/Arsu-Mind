@@ -369,6 +369,45 @@ fun DocumentStudioScreen(
                         Spacer(Modifier.width(6.dp))
                         Text(if (isHl) "System Print Dialog (Vector PDF)" else "System Print Dialog")
                     }
+                    var selfTestStatus by remember { mutableStateOf<String?>(null) }
+                    OutlinedButton(
+                        onClick = {
+                            scope.launch {
+                                selfTestStatus = if (isHl) "Self-test chal raha hai..." else "Running self-test..."
+                                val sampleReply = """
+                                    ```htm
+                                    <!DOCTYPE html>
+                                    <html><head><title>Self Test Routine</title>
+                                    <style>body{background:#fff;color:#000;font-family:sans-serif;padding:24px;}h1{color:#c62828;}</style>
+                                    </head><body><h1>Healthy Morning Routine</h1><p>Self-test OK: Red, White & Black.</p>
+                                """.trimIndent()
+                                val doc = app.arsumind.android.core.export.HtmlBlockExtractor.detect(sampleReply)
+                                if (doc == null) {
+                                    selfTestStatus = "FAIL: HtmlBlockExtractor returned null"
+                                    return@launch
+                                }
+                                val res = container.fileManager.saveAutoPdfFromHtml(doc.title, doc.html)
+                                selfTestStatus = res.fold(
+                                    onFailure = { "FAIL: ${it.message ?: "render error"}" },
+                                    onSuccess = { out ->
+                                        val check = app.arsumind.android.core.export.PdfVisualVerifier.verify(java.io.File(out.entity.filePath))
+                                        if (check.isValid) "PASS: ${out.entity.name} · ${check.pageCount} page(s) · ${out.entity.sizeBytes / 1024} KB"
+                                        else "FAIL: ${check.issue}"
+                                    }
+                                )
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(if (isHl) "Test Auto-PDF (Self-Test)" else "Run Auto-PDF Self-Test")
+                    }
+                    selfTestStatus?.let { status ->
+                        Text(
+                            text = status,
+                            style = ArsuType.metadata,
+                            color = if (status.startsWith("PASS")) colors.freeSuccess else if (status.startsWith("FAIL")) colors.errorBlocked else colors.cyanFocus
+                        )
+                    }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                         OutlinedButton(
                             onClick = {

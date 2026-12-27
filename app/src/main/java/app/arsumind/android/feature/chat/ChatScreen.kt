@@ -431,30 +431,37 @@ fun ChatScreen(
                     ) {
                         items(state.messages, key = { it.id }) { msg ->
                             val detectedHtml = remember(msg.id, msg.content, msg.state) {
-                                if (msg.role == MessageRole.ASSISTANT.name && msg.state == TurnState.COMPLETE.name) {
+                                if (msg.role == MessageRole.ASSISTANT.name && msg.state != TurnState.STREAMING.name) {
                                     app.arsumind.android.core.export.HtmlBlockExtractor.detect(msg.content)
                                 } else null
                             }
                             var autoConverting by remember(msg.id) { mutableStateOf(false) }
                             var autoError by remember(msg.id) { mutableStateOf<String?>(null) }
-                            if (detectedHtml != null && fileManager != null && linked[msg.id].isNullOrEmpty()) {
-                                LaunchedEffect(msg.id) {
-                                    autoConverting = true
-                                    autoError = null
-                                    fileManager.saveAutoPdfFromHtml(
-                                        title = detectedHtml.title,
-                                        html = detectedHtml.html,
-                                        chatId = state.chatId,
-                                        messageId = msg.id
-                                    ).onSuccess { res ->
-                                        snackbar.showSnackbar(
-                                            if (hl) "${res.entity.name} PDF ban gayi (${res.pageCount} page)"
-                                            else "Saved ${res.entity.name} (${res.pageCount} page(s))"
-                                        )
-                                    }.onFailure { err ->
-                                        autoError = err.message ?: "PDF conversion failed."
+                            val runAutoConvert: () -> Unit = {
+                                if (detectedHtml != null && fileManager != null && !autoConverting) {
+                                    scope.launch {
+                                        autoConverting = true
+                                        autoError = null
+                                        fileManager.saveAutoPdfFromHtml(
+                                            title = detectedHtml.title,
+                                            html = detectedHtml.html,
+                                            chatId = state.chatId,
+                                            messageId = msg.id
+                                        ).onSuccess { res ->
+                                            snackbar.showSnackbar(
+                                                if (hl) "${res.entity.name} PDF ban gayi (${res.pageCount} page)"
+                                                else "Saved ${res.entity.name} (${res.pageCount} page(s))"
+                                            )
+                                        }.onFailure { err ->
+                                            autoError = err.message ?: "PDF conversion failed."
+                                        }
+                                        autoConverting = false
                                     }
-                                    autoConverting = false
+                                }
+                            }
+                            if (detectedHtml != null && fileManager != null && linked[msg.id].isNullOrEmpty()) {
+                                LaunchedEffect(msg.id, msg.state) {
+                                    runAutoConvert()
                                 }
                             }
                             MessageItemView(
@@ -492,13 +499,20 @@ fun ChatScreen(
                                     color = colors.cyanFocus,
                                     modifier = Modifier.padding(top = 4.dp)
                                 )
-                            } else if (autoError != null) {
-                                Text(
-                                    text = autoError.orEmpty(),
-                                    style = ArsuType.metadata,
-                                    color = colors.errorBlocked,
-                                    modifier = Modifier.padding(top = 4.dp)
-                                )
+                            } else if (detectedHtml != null && fileManager != null && linked[msg.id].isNullOrEmpty()) {
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    if (autoError != null) {
+                                        Text(
+                                            text = autoError.orEmpty(),
+                                            style = ArsuType.metadata,
+                                            color = colors.errorBlocked,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                    }
+                                    TextButton(onClick = runAutoConvert) {
+                                        Text(if (hl) "PDF Banao" else "Convert to PDF", color = colors.cyanFocus)
+                                    }
+                                }
                             }
                             if (fileManager != null) {
                                 linked[msg.id].orEmpty().forEach { file ->
