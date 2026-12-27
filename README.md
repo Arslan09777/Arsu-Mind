@@ -1,9 +1,10 @@
 # ARSU Mind Release Binaries
 
-Latest release: **v1.2.1** (`versionCode 121`, branch `integrate/arsu-agent-120` @ `ee42c53`)
+Latest release: **v1.4.0** (`versionCode 140`, branch `feat/v1.4.0`)
 
-- Direct APK download: https://github.com/Arslan09777/Arsu-Mind/raw/refs/heads/releases/ARSU-Mind-v1.2.1.apk
-- SHA-256: `b2b9652eca75ddd8111737e5bd5a6d43e070586d967a5748915c62ad4656e91a`
+- Direct APK download: https://github.com/Arslan09777/Arsu-Mind/raw/refs/heads/releases/ARSU-Mind-v1.4.0.apk
+- SHA-256: `603e4eecb3892df259d3287d5b15e71c4886123a4f7b21c5aaf04d0207e364cf`
+- Package ID: `app.arsumind.android`
 - Signing cert SHA-256: `8107f93dba92277389483603476435c1c597bf705f2af2633fd5e97ca2c18705`
 
-Install directly over v1.1.3 / v1.1.2 / v1.1.1 / v1.1.0 / v1.0.4 without uninstalling to preserve all API keys, chats, and settings.
+Install directly over your original ARSU Mind without uninstalling to preserve all API keys, chats, and settings.
