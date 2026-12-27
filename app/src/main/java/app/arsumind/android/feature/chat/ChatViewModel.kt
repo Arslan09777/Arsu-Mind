@@ -1,6 +1,8 @@
 package app.arsumind.android.feature.chat
 
 import android.net.Uri
+import app.arsumind.android.core.tools.ChatAgent
+import app.arsumind.android.core.tools.AgentExecutor
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import app.arsumind.android.app.AppContainer
@@ -538,7 +540,19 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
         currentAttemptId?.let { container.providerRegistry.cancelAllForAttempt(it) }
         activeStreamJob?.cancel()
         activeStreamJob = null
-        _uiState.update { it.copy(isStreaming = false, turnState = TurnState.STOPPED) }
+        _uiState.update { it.copy(isStreaming = false, turnState = TurnState.STOPPED, statusNotice = null) }
+    }
+
+    private suspend fun generate(
+        plan: ChatAgent.Plan, draft: ChatAgent.Draft, chat: String, message: String, hl: Boolean
+    ): String {
+        val failed = AgentExecutor(container.fileManager).execute(plan, draft, chat, message) { ext ->
+            _uiState.update { it.copy(statusNotice = if (hl) "$ext ban raha hai…" else "Creating $ext…") }
+        }
+        val notice = if (failed.isEmpty()) "" else if (hl)
+            "\n\nSave nahi hua · ${failed.joinToString()}. Data aur storage check karo."
+            else "\n\nCould not save ${failed.joinToString()}. Check the data and available storage."
+        return draft.preview() + notice
     }
 
     private fun sendMessageInternal(
@@ -574,6 +588,46 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
                 val isAuto = state.pinnedCandidate == null && !state.isOfflineDemo
                 val strictFree = container.strictFreeEnabled.value
                 val now = System.currentTimeMillis()
+                val hl = language == AppLanguage.HINGLISH
+                val prior = if (reuseUserMessageId == null) state.messages else
+                    state.messages.takeWhile { it.id != reuseUserMessageId }
+                val recent = prior.asReversed().asSequence().filter { it.role == MessageRole.USER.name }
+                    .take(4).map { it.content.take(1500) }.toList().asReversed()
+                val previous = prior.lastOrNull { it.role == MessageRole.ASSISTANT.name && it.state == TurnState.COMPLETE.name }
+                val plan = if (ephemeral) null else ChatAgent.resolve(text, recent, previous?.content, attachments.isNotEmpty())
+                if (plan != null && attachments.isEmpty()) {
+                    // A sample or a direct re-export needs no provider, API key or paid request.
+                    val source = previous?.content.orEmpty()
+                    val local = ChatAgent.sampleBill(plan, hl) ?: if (
+                        plan.reuse && source.startsWith("# ") && source.contains('\n') &&
+                        previous != null && container.fileManager.watchFiles(previous.chatId).first().any { it.messageId == previous.id }
+                    ) ChatAgent.Draft(source.substringBefore('\n').removePrefix("# ").take(80),
+                        source.substringAfter('\n').trim()) else null
+                    if (local != null) {
+                        val chat = ensureChatId(text, state)
+                        chatId = chat
+                        val user = reuseUserMessageId ?: UUID.randomUUID().toString()
+                        if (reuseUserMessageId == null) saveMessage(chat, MessageEntity(
+                            id = user, chatId = chat, parentId = parentId, role = MessageRole.USER.name,
+                            content = text, state = TurnState.COMPLETE.name, createdAtMillis = now
+                        ), false)
+                        val result = MessageEntity(
+                            id = replaceAssistantMessageId ?: UUID.randomUUID().toString(),
+                            chatId = chat, parentId = user, role = MessageRole.ASSISTANT.name,
+                            content = local.preview(), state = TurnState.CONNECTING.name,
+                            providerName = "ARSU Tools", createdAtMillis = replaceAssistantCreatedAtMillis ?: now + 1
+                        )
+                        assistantMsg = result
+                        saveMessage(chat, result, false)
+                        if (clearComposer) _uiState.update { it.copy(draft = "") }
+                        val rendered = generate(plan, local, chat, result.id, hl)
+                        saveMessage(chat, result.copy(content = rendered, state = TurnState.COMPLETE.name), false)
+                        if (turnId == currentTurnId) _uiState.update {
+                            it.copy(isStreaming = false, turnState = TurnState.COMPLETE, statusNotice = null)
+                        }
+                        return@launch
+                    }
+                }
                 val allCandidates = if (state.isOfflineDemo) {
                     listOfNotNull(state.pinnedCandidate)
                 } else {
@@ -831,7 +885,8 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
                     }
 
                     val budgeted = ContextBudgeter.fit(
-                        systemPrompt = language.replyInstruction + app.arsumind.android.core.export.DocumentBrief.instructions(text),
+                        systemPrompt = language.replyInstruction + (plan?.let { ChatAgent.prompt(it) }
+                            ?: app.arsumind.android.core.export.DocumentBrief.instructions(text)),
                         historyTurns = historyTurns,
                         currentUserTurn = currentTurn,
                         modelContextLimit = candidate.contextLimit,
@@ -898,17 +953,18 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
                         if (stoppedByUser) return@collect
                         when (evt) {
                             is StreamEvent.Start -> {
-                                _uiState.update { it.copy(turnState = TurnState.STREAMING) }
+                                _uiState.update { it.copy(turnState = TurnState.STREAMING,
+                                    statusNotice = if (plan == null) null else if (hl) "Details taiyar ho rahi hain…" else "Preparing document…") }
                             }
                             is StreamEvent.Delta -> {
                                 hasEmittedOutput = true
                                 buffer.append(evt.text)
                                 val t = System.currentTimeMillis()
                                 val interval = if (buffer.length > 4000) 250L else 145L
-                                if (t - lastFlushMs >= interval) {
+                                if (plan == null && t - lastFlushMs >= interval) {
                                     lastFlushMs = t
                                     currentAssistantMsg = currentAssistantMsg.copy(
-                                        content = buffer.toString(),
+                                        content = if (plan == null) buffer.toString() else "",
                                         state = TurnState.STREAMING.name
                                     )
                                     assistantMsg = currentAssistantMsg
@@ -977,7 +1033,7 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
 
                     if (stoppedByUser) {
                         currentAssistantMsg = currentAssistantMsg.copy(
-                            content = buffer.toString(),
+                            content = if (plan == null) buffer.toString() else "",
                             state = TurnState.STOPPED.name,
                             latencyMs = finalLatency,
                             firstTokenMs = finalFirstToken
@@ -1003,8 +1059,19 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
                             saveMessage(resolvedChatId, currentAssistantMsg, ephemeral)
                             break
                         }
+                        val output = if (plan == null) content else {
+                            val reply = withContext(Dispatchers.Default) {
+                                runCatching { ChatAgent.decode(plan, content, hl) }.getOrNull()
+                            }
+                            when (reply) {
+                                is ChatAgent.Reply.Ready -> generate(plan, reply.draft, resolvedChatId, assistantMsgId, hl)
+                                is ChatAgent.Reply.Ask -> ChatAgent.question(plan, reply.question, hl)
+                                null -> if (hl) "Model se sahi file data nahi mila. Retry karo ya ARSU Tools se banao."
+                                    else "The model returned invalid document data. Retry or use ARSU Tools."
+                            }
+                        }
                         currentAssistantMsg = currentAssistantMsg.copy(
-                            content = content,
+                            content = output,
                             state = TurnState.COMPLETE.name,
                             errorSummary = null,
                             latencyMs = finalLatency,
@@ -1056,7 +1123,7 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
                                 TurnState.INTERRUPTED
                             }
                             currentAssistantMsg = currentAssistantMsg.copy(
-                                content = buffer.toString(),
+                                content = if (plan == null) buffer.toString() else "",
                                 state = nextState.name,
                                 errorSummary = displaySummary,
                                 latencyMs = finalLatency,

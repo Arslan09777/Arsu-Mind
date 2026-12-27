@@ -148,6 +148,16 @@ fun ChatScreen(
     val snackbar = remember { SnackbarHostState() }
     val listState = rememberLazyListState()
 
+    val fileFlow = remember(fileManager, state.chatId, state.isTemporary, state.isOfflineDemo) {
+        val id = state.chatId
+        if (fileManager != null && id != null && !state.isTemporary && !state.isOfflineDemo)
+            fileManager.watchFiles(id)
+        else kotlinx.coroutines.flow.flowOf(emptyList<app.arsumind.android.data.GeneratedFileEntity>())
+    }
+    val documents by fileFlow.collectAsState(initial = emptyList())
+    val linked = remember(documents, state.chatId) {
+        documents.filter { it.chatId == state.chatId }.groupBy { it.messageId }
+    }
     var export by remember(state.chatId) { mutableStateOf<Pair<MessageEntity, String>?>(null) }
     var exporting by remember { mutableStateOf(false) }
     val hl = language == AppLanguage.HINGLISH
@@ -436,6 +446,13 @@ fun ChatScreen(
                                 onLinkClick = { url -> viewModel.requestOpenLink(url) },
                                 onCopiedCode = { scope.launch { snackbar.showSnackbar(s.copied) } }
                             )
+                            if (fileManager != null) {
+                                linked[msg.id].orEmpty().forEach { file ->
+                                    androidx.compose.runtime.key(file.id) {
+                                        DocumentCard(file, fileManager, hl, snackbar)
+                                    }
+                                }
+                            }
                         }
                     }
 
@@ -997,7 +1014,9 @@ private fun MessageItemView(
                 )
             }
 
-            val ready = message.content.isNotBlank() && message.state != TurnState.STREAMING.name
+            val ready = message.content.isNotBlank() && message.state != TurnState.STREAMING.name &&
+                !message.content.startsWith("Details needed · ") && !message.content.startsWith("Details chahiye · ") &&
+                !message.content.contains("<!DOCTYPE html", ignoreCase = true)
             val hasTable = remember(ready, message.content) {
                 ready && '|' in message.content && DocumentExporter.hasMarkdownTable(message.content)
             }
@@ -1068,6 +1087,65 @@ private fun MessageItemView(
                         )
                     }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DocumentCard(
+    file: app.arsumind.android.data.GeneratedFileEntity,
+    manager: app.arsumind.android.core.tools.FileGenerationManager,
+    hl: Boolean,
+    snackbar: SnackbarHostState
+) {
+    val colors = ArsuTheme.colors
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val failed = if (hl) "File ya compatible app nahi mili." else "File or compatible viewer unavailable."
+    var busy by remember { mutableStateOf(false) }
+    val download = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument(file.mimeType)) { uri ->
+        if (uri != null) scope.launch {
+            busy = true
+            val ok = withContext(Dispatchers.IO) {
+                runCatching {
+                    File(file.filePath).inputStream().use { input ->
+                        requireNotNull(context.contentResolver.openOutputStream(uri, "w")).use { out ->
+                            check(input.copyTo(out) == file.sizeBytes)
+                        }
+                    }
+                }.isSuccess
+            }
+            busy = false
+            snackbar.showSnackbar(if (!ok) failed else if (hl) "File save ho gayi" else "File saved")
+        }
+    }
+    fun launchFile(share: Boolean) {
+        scope.launch {
+            busy = true
+            val intent = withContext(Dispatchers.IO) {
+                if (share) manager.shareIntent(file) else manager.openIntent(file)
+            }
+            busy = false
+            intent.mapCatching { context.startActivity(Intent.createChooser(it, file.name)) }
+                .onFailure { snackbar.showSnackbar(failed) }
+        }
+    }
+    Surface(
+        modifier = Modifier.fillMaxWidth().padding(top = 10.dp),
+        shape = RoundedCornerShape(20.dp), color = colors.surface,
+        border = BorderStroke(1.dp, colors.primary.copy(alpha = .35f))
+    ) {
+        Column(Modifier.padding(14.dp)) {
+            Text(file.name, color = colors.primaryText, style = ArsuType.button)
+            Text(file.category + "  ·  " + ((file.sizeBytes + 1023) / 1024) + " KB  ·  ARSU Files",
+                style = ArsuType.metadata, color = colors.secondaryText)
+            Row(Modifier.horizontalScroll(rememberScrollState())) {
+                TextButton(enabled = !busy, onClick = { launchFile(false) }) { Text(if (hl) "Kholo" else "Open", color = colors.primary) }
+                TextButton(enabled = !busy, onClick = {
+                    runCatching { download.launch(file.name) }.onFailure { scope.launch { snackbar.showSnackbar(failed) } }
+                }) { Text("Download", color = colors.cyanFocus) }
+                TextButton(enabled = !busy, onClick = { launchFile(true) }) { Text("Share", color = colors.primary) }
             }
         }
     }

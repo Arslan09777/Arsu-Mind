@@ -1,0 +1,54 @@
+package app.arsumind.android
+
+import app.arsumind.android.core.tools.ChatAgent
+import app.arsumind.android.core.tools.ChatAgent.Format
+import app.arsumind.android.core.export.DocumentLayout
+import org.junit.Assert.*
+import org.junit.Test
+
+class ChatAgentTest {
+    @Test fun followUpWithNoFormatUsesLocalInvoice() {
+        val task = requireNotNull(ChatAgent.resolve("ok test bana do",
+            listOf("Ek sales invoice PDF banao"), "Share details or sample?", false))
+        assertEquals(listOf(Format.PDF), task.formats)
+        val draft = requireNotNull(ChatAgent.sampleBill(task, true))
+        assertEquals("Sample Invoice", draft.title)
+        assertTrue(draft.body.contains("₹64900.00"))
+        val workbook = DocumentLayout.workbook("Bill", ChatAgent.tableBody(draft))
+        assertEquals(2, workbook.sheets.size)
+    }
+
+    @Test fun pendingRequestKeepsFormatAndDoesNotInventData() {
+        val p = requireNotNull(ChatAgent.plan("quotation docx banao", emptyList(), false))
+        val ask = ChatAgent.question(p, "Client?", true)
+        val next = requireNotNull(ChatAgent.resolve("ABC Studio", emptyList(), ask, false))
+        assertEquals("quotation", next.kind)
+        assertEquals(listOf(Format.DOCX), next.formats)
+        assertNull(ChatAgent.sampleBill(next, true))
+        assertNull(ChatAgent.resolve("cancel", emptyList(), ask, false))
+    }
+
+    @Test fun doNotInvokeForOrdinaryChat() {
+        assertNull(ChatAgent.plan("PDF kaise banaun?", emptyList(), false))
+        assertNull(ChatAgent.plan("hello", listOf("invoice banao"), false))
+        assertNull(ChatAgent.plan("ok test bana do", emptyList(), false))
+        assertNull(ChatAgent.plan("write HTML code for invoice", emptyList(), false))
+    }
+
+    @Test fun explicitFormatsAndInvalidCalls() {
+        val plan = requireNotNull(ChatAgent.plan("Create PDF and Word report", emptyList(), false))
+        assertEquals(listOf(Format.PDF, Format.DOCX), plan.formats)
+        listOf("<!DOCTYPE HTML>", """{"tool":"exec"}""", """{"tool":"document","title":"x","body":"<html>"}""")
+            .forEach { assertTrue(runCatching { ChatAgent.decode(plan, it, false) }.isFailure) }
+    }
+
+    @Test fun photoToSheetAndConversion() {
+        val plan = requireNotNull(ChatAgent.plan("Bill ko Excel bana do", emptyList(), true))
+        assertEquals("table", plan.kind)
+        val response = """{"tool":"table","title":"Stock","headers":["Item","Qty","Price"],"rows":[["A","10","500"]]}"""
+        val result = ChatAgent.decode(plan,response,false) as ChatAgent.Reply.Ready
+        assertTrue(result.draft.body.contains("| A | 10 | 500 |"))
+        assertTrue(requireNotNull(ChatAgent.plan("Isko PDF bana do",listOf("Excel banao"),false)).reuse)
+        assertTrue(runCatching { ChatAgent.decode(plan, response.replace(",\"500\"", ""), false) }.isFailure)
+    }
+}

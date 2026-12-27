@@ -25,6 +25,21 @@ class FileGenerationManager(
     private val context: Context,
     private val db: ArsuDatabase?
 ) {
+    fun watchFiles(chat: String) = db?.generatedFileDao()?.observeForChat(chat)
+        ?: kotlinx.coroutines.flow.flowOf(emptyList<GeneratedFileEntity>())
+
+    private suspend fun register(entity: GeneratedFileEntity) {
+        try {
+            AgentExecutor.verify(entity)
+            requireNotNull(db).generatedFileDao().upsert(entity)
+        } catch (cancel: kotlinx.coroutines.CancellationException) {
+            throw cancel
+        } catch (e: Exception) {
+            File(entity.filePath).delete()
+            throw e
+        }
+    }
+
     private val rootDir: File by lazy {
         File(context.filesDir, "arsu_files").apply { mkdirs() }
     }
@@ -88,7 +103,7 @@ class FileGenerationManager(
                 createdAtMillis = now,
                 updatedAtMillis = now
             )
-            db?.generatedFileDao()?.upsert(entity)
+            register(entity)
             entity
         }
     }
@@ -131,7 +146,7 @@ class FileGenerationManager(
                 createdAtMillis = now,
                 updatedAtMillis = now
             )
-            db?.generatedFileDao()?.upsert(entity)
+            register(entity)
             entity
         }
     }
@@ -161,7 +176,7 @@ class FileGenerationManager(
                 createdAtMillis = now,
                 updatedAtMillis = now
             )
-            db?.generatedFileDao()?.upsert(entity)
+            register(entity)
             entity
         }
     }
@@ -190,7 +205,7 @@ class FileGenerationManager(
                 createdAtMillis = now,
                 updatedAtMillis = now
             )
-            db?.generatedFileDao()?.upsert(entity)
+            register(entity)
             entity
         }
     }
@@ -221,7 +236,7 @@ class FileGenerationManager(
                 createdAtMillis = now,
                 updatedAtMillis = now
             )
-            db?.generatedFileDao()?.upsert(entity)
+            register(entity)
             entity
         }
     }
