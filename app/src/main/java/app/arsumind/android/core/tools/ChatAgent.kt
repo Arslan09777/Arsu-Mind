@@ -18,7 +18,7 @@ object ChatAgent {
         data class Answer(val text: String) : Reply
     }
 
-    private val format = Regex("""(?i)\b(pdf|word(?: document)?|docx|excel|spreadsheet|xlsx|csv|pptx?|slides|presentation)\b|पीडीएफ|एक्सेल""")
+    private val format = Regex("""(?i)\b(pdf|word(?: document)?|docx|excel|spreadsheet|xlsx|csv|pptx?|slides|presentation|sheet)\b|पीडीएफ|एक्सेल""")
     private val bill = Regex("""(?i)\b(invoices?|quotations?|bills?|receipts?)\b|इनवॉइस|बिल""")
     private val create = Regex("""(?i)\b(make|generate|draft|prepare|create|convert|export|save|send|download|bana\w*|bna\w*|karo|kro|kar do|kr do|de do|chahiye|nikalo|update|edit|add|change)\b|बना|कर दो|चाहिए""")
     private val sample = Regex("""(?i)\b(test|sample|demo|example|dummy)\b|सैंपल|टेस्ट""")
@@ -123,15 +123,48 @@ object ChatAgent {
     }
 
     fun localCalculation(input: String): String? {
+        val text = input.trim()
         val match = Regex("""(?i)^(?:/agent\s+)?(gst|discount|profit|multiply|add|subtract|divide)\s+(-?\d{1,15}(?:\.\d{1,6})?)\s+(-?\d{1,15}(?:\.\d{1,6})?)%?$""")
-            .matchEntire(input.trim()) ?: return null
-        return runCatching {
-            assistantResult(buildJsonObject {
-                put("operation", match.groupValues[1].lowercase())
-                put("a", match.groupValues[2])
-                put("b", match.groupValues[3])
-            }, "calculate", false)
-        }.getOrNull()
+            .matchEntire(text)
+        if (match != null) {
+            return runCatching {
+                assistantResult(buildJsonObject {
+                    put("operation", match.groupValues[1].lowercase())
+                    put("a", match.groupValues[2])
+                    put("b", match.groupValues[3])
+                }, "calculate", false)
+            }.getOrNull()
+        }
+        // Natural language EN/Hinglish: "Calculate 18% GST on 50000", "18% gst on 50000", "50000 ka 18% GST"
+        val pctFirst = Regex("""(?i)(?:calculate\s+)?(\d{1,3}(?:\.\d{1,4})?)\s*%\s*(gst|discount)\s+(?:on|par|pe|for|of)\s+(?:₹|rs\.?\s*|inr\s*)?(\d{1,15}(?:,\d{2,3})*(?:\.\d{1,6})?)""")
+            .find(text)
+        if (pctFirst != null) {
+            val rate = pctFirst.groupValues[1]
+            val op = pctFirst.groupValues[2].lowercase()
+            val base = pctFirst.groupValues[3].replace(",", "")
+            return runCatching {
+                assistantResult(buildJsonObject {
+                    put("operation", op)
+                    put("a", base)
+                    put("b", rate)
+                }, "calculate", false)
+            }.getOrNull()
+        }
+        val baseFirst = Regex("""(?i)(?:₹|rs\.?\s*|inr\s*)?(\d{1,15}(?:,\d{2,3})*(?:\.\d{1,6})?)\s+(?:ka|par|pe|on)\s+(\d{1,3}(?:\.\d{1,4})?)\s*%\s*(gst|discount)""")
+            .find(text)
+        if (baseFirst != null) {
+            val base = baseFirst.groupValues[1].replace(",", "")
+            val rate = baseFirst.groupValues[2]
+            val op = baseFirst.groupValues[3].lowercase()
+            return runCatching {
+                assistantResult(buildJsonObject {
+                    put("operation", op)
+                    put("a", base)
+                    put("b", rate)
+                }, "calculate", false)
+            }.getOrNull()
+        }
+        return null
     }
 
     fun sampleBill(plan: Plan, hl: Boolean): Draft? {

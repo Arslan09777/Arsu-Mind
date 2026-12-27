@@ -1,41 +1,39 @@
-# ARSU Mind v1.1.3 (versionCode 113) — Document Studio & Performance
+# ARSU Mind v1.4.0 (versionCode 140) — Adaptive Testing, Dynamic Agent & Original App Update
 
 ## Download
-- **Direct APK Download**: https://github.com/Arslan09777/Arsu-Mind/raw/refs/heads/releases/ARSU-Mind-v1.1.3.apk
-- **Checksum (SHA-256)**: `666986d0d293025610a7fc789bf3a4d51fde02f8390eab301b6b22386226c746`
-- **Package ID**: `app.arsumind.android`
+- **Direct APK Download**: https://github.com/Arslan09777/Arsu-Mind/raw/refs/heads/releases/ARSU-Mind-v1.4.0.apk
+- **Checksum (SHA-256)**: `603e4eecb3892df259d3287d5b15e71c4886123a4f7b21c5aaf04d0207e364cf`
+- **Package ID**: `app.arsumind.android` (production ID — **NOT** `.debug`)
 - **Signing Certificate SHA-256**: `8107f93dba92277389483603476435c1c597bf705f2af2633fd5e97ca2c18705` (RSA 4096-bit, APK Signature Scheme v3)
 
-> **In-Place Upgrade**: Install directly **over v1.1.2 / v1.1.1 / v1.1.0 / v1.0.4** without uninstalling. All saved API keys, chats, settings, generated files, and model preferences are preserved.
+> **Seamless In-Place Update**: Install directly **over your original ARSU Mind** (`v1.0.x` / `v1.1.x` / `v1.2.1`) without uninstalling. All saved API keys, chat history, generated files, and preferences are preserved.
 
-## Integrated Branch
-- Source branch: `codex/document-studio-performance` (`e3c9714155372643ff077824e64b5bca85d982b8`)
-- Checkpoint tag before integration: `checkpoint-v1.1.2-pre-codex` (`5e82388`)
+## Source Lineage
+- Base branch: `integrate/arsu-130` (`597268d22255f8a4026ef39c9bbbbde162239dee`)
+- Release branch: `feat/v1.4.0`
+- Recovery branch saved: `recovery/pre-v1.4.0` (`ee42c53`)
 
-## What Was Fixed During Integration
-1. **`ReportPdf.kt:140` Compile Error (fixed CI failure from run `52093446334`)**: `android.graphics.pdf.PdfDocument` does not implement `Closeable`, so `PdfDocument().use { ... }` failed to compile. Replaced with `try { ... } finally { pdf.close() }` and guarded `doc.finishPage(page)` with `::page.isInitialized`.
-2. **`.github/workflows/android-verify.yml`**: Expanded triggers to `main`, `codex/document-studio-performance`, `integrate/**`, pull requests to `main`, and `workflow_dispatch`.
-
-## Key Improvements in v1.1.3
-- **Document Studio (`ReportPdf`, `DocumentLayout`, `DocumentBrief`, `BillDraft`)**:
-  - Measured PDF table rendering with automatic page breaks and landscape support for wide (>5 column) tables.
-  - Editable Word (`.docx`) tables and clean formatting (no boilerplate footer dump).
-  - Multi-sheet Excel (`.xlsx`) workbooks preserving all sheets, live formulas, leading zeros (phone numbers), and percentages, with no duplicate totals.
-  - PowerPoint (`.pptx`) slide pagination that preserves every word without overflow.
-  - Offline Invoice & Quotation forms in `ToolsScreen` (exact `BigDecimal` math: e.g. `₹50,000 + ₹5,000 = ₹55,000 + 18% GST ₹9,900 = ₹64,900`).
-  - Bilingual document review & editing before export.
-- **Performance & Model Testing**:
-  - Chat route ranking moved off the UI thread.
-  - Corrected model testing counters and streamlined model/file processing.
+## Root Causes Discovered & Fixed
+1. **Why Debug APK Installed Separately**: `debug` buildType applies `applicationIdSuffix = ".debug"` (`app.arsumind.android.debug`). This `v1.4.0` deliverable is the **signed `release` build** using the original `app.arsumind.android` ID and original `arsu-mind-release.jks` keystore (`8107f93d...`).
+2. **Why Model Testing Failed After 8–10 Models**: `ModelHealthTester` used a hardcoded `delay(200)` (~300 req/min), instantly tripping free-tier RPM limits. Fixed with:
+   - **`AdaptiveQueuePolicy`**: `5s → 15s → 30s → 60s` exponential backoff with jitter + `Retry-After` priority.
+   - **Per-quota-group adaptive pacing** (`750ms` base, doubles on `429`, eases down on `WORKING`).
+   - **Persistent `429` cooldowns** written to Room `rateLimitDao` (`RateLimitEntity`).
+   - **Preserves previously `WORKING` status** on transient `429` / `5xx`.
+   - **Tracks `skippedCount` & `nextRetryMillis`** — unprocessed models are never falsely marked `FAILED`.
+3. **Natural-Language Calculations & Sheet Routing (`ChatAgent`)**:
+   - Added deterministic `BigDecimal` parsing for EN/Hinglish prompts like `"Calculate 18% GST on 50000"`, `"50,000 par 18% GST"`, and `"10% discount on 2500"`.
+   - Added `sheet` to `ChatAgent.format` regex so `"Make an inventory sheet for a garment business."` correctly routes to XLSX (caught by new acceptance test!).
 
 ## Verification
-- **Debug Unit Tests**: **64/64** passed (0 failures, 0 errors, 0 skipped) — includes all 6 `StudioTest` tests (`allSheetsAndTotals`, `noDuplicateTotal`, `noInstructionDump`, `invoiceMath`, `paginateLongSlidesWithoutDroppingWords`, `tablesAreEditable`).
-- **Release Unit Tests**: **64/64** passed (0 failures, 0 errors, 0 skipped).
+- **Debug Unit Tests**: **81/81** passed (0 failures, 0 errors, 0 skipped).
+- **Release Unit Tests**: **81/81** passed (0 failures, 0 errors, 0 skipped).
 - **Android Lint**: `lintDebug` and `lintRelease` passed.
 - **Builds**: `assembleDebug` and signed R8-minified `assembleRelease` passed.
-- **Package & Version (`aapt2`)**: `app.arsumind.android`, `versionCode=113`, `versionName=1.1.3`, `minSdk=29`, `targetSdk=35`.
-- **Signature (`apksigner`)**: Verified (v3, RSA 4096-bit, cert SHA-256 matches v1.1.2).
+- **Package & Version (`aapt2`)**: `app.arsumind.android`, `versionCode=140`, `versionName=1.4.0`, `minSdk=29`, `targetSdk=35`.
+- **Signature (`apksigner`)**: Verified (v3, RSA 4096-bit, cert SHA-256 matches `v1.0.0`–`v1.2.1`).
 - **64-bit ELF Alignment**: 6/6 `.so` libraries 16 KB aligned.
 
 ## Known Limitations
-- No provider API keys are configured in this VM and no physical device/emulator is attached. All testing ran via unit tests & MockWebServer; live inference testing runs on your device inside **Model Testing** using your saved keys.
+- No provider API keys are configured in this build VM and no physical device/emulator is attached. All tests ran via unit tests & MockWebServer; live inference testing runs on your device inside **Model Testing** using your saved keys.
+- Persistent WorkManager scheduling for queued model tests across full process death and external live web-search integrations are not bundled in this release.

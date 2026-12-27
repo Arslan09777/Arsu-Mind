@@ -45,11 +45,13 @@ data class ModelTestProgress(
     val currentModelId: String = "",
     val totalEligible: Int = 0,
     val testedCount: Int = 0,
+    val skippedCount: Int = 0,
     val workingCount: Int = 0,
     val rateLimitedCount: Int = 0,
     val unavailableCount: Int = 0,
     val failedCount: Int = 0,
     val avgLatencyMs: Long? = null,
+    val nextRetryMillis: Long? = null,
     val lastSummary: String = ""
 )
 
@@ -66,11 +68,42 @@ data class SingleModelTestOutcome(
 )
 
 /**
+ * Pure, deterministic adaptive rate-limit & backoff policy for model testing queues.
+ * Prevents the "8-10 models succeed then rest fail" failure mode.
+ */
+object AdaptiveQueuePolicy {
+    val backoffStepsSeconds = longArrayOf(5L, 15L, 30L, 60L)
+    const val BASE_PACE_MS = 750L
+    const val MAX_ADAPTIVE_PACE_MS = 15_000L
+
+    fun computeBackoffMs(attempt: Int, retryAfterSeconds: Long? = null, jitterFraction: Double = 0.0): Long {
+        val baseMs = if (retryAfterSeconds != null && retryAfterSeconds > 0L) {
+            retryAfterSeconds.coerceAtMost(3600L) * 1000L
+        } else {
+            val idx = (attempt - 1).coerceIn(0, backoffStepsSeconds.lastIndex)
+            backoffStepsSeconds[idx] * 1000L
+        }
+        val clampedJitter = jitterFraction.coerceIn(0.0, 0.25)
+        return (baseMs * (1.0 + clampedJitter)).toLong()
+    }
+
+    fun nextAdaptivePaceMs(currentPaceMs: Long, hadRateLimit: Boolean): Long =
+        if (hadRateLimit) (currentPaceMs * 2L).coerceIn(BASE_PACE_MS, MAX_ADAPTIVE_PACE_MS)
+        else (currentPaceMs - 100L).coerceAtLeast(BASE_PACE_MS)
+
+    /** Preserve a previously verified WORKING status when a temporary 429 or 5xx occurs. */
+    fun shouldPreserveWorkingStatus(previous: ModelHealthStatus, incoming: ModelHealthStatus): Boolean =
+        previous == ModelHealthStatus.WORKING &&
+            (incoming == ModelHealthStatus.RATE_LIMITED || incoming == ModelHealthStatus.TEMP_UNAVAILABLE)
+}
+
+/**
  * Shared, lifecycle-safe Model Health Testing Engine used by both automatic & manual testing.
  * - Runs on its own SupervisorJob + Dispatchers.IO scope so navigating away from a screen
  *   NEVER prematurely cancels an active testing queue.
  * - Prevents duplicate concurrent queues via AtomicBoolean guard.
- * - Tracks live measured progress, average latency, and test history.
+ * - Uses per-quota-group adaptive pacing, Retry-After cooldown persistence, and bounded retries.
+ * - Never marks unprocessed/skipped models as FAILED when a quota group hits HTTP 429.
  * - Never tests PAID/UNKNOWN models unattended; Custom APIs bypass missing-pricing locks.
  * - Respects HTTP 401/402/403/404/429/5xx/offline without deleting model records.
  */
@@ -372,10 +405,29 @@ class ModelHealthTester(private val repo: ArsuRepository) {
         }
 
         if (!outcome.pauseNetworkAll) {
+            val statusToSave = if (AdaptiveQueuePolicy.shouldPreserveWorkingStatus(candidate.healthStatus, outcome.healthStatus)) {
+                ModelHealthStatus.WORKING
+            } else {
+                outcome.healthStatus
+            }
+            if (outcome.healthStatus == ModelHealthStatus.RATE_LIMITED) {
+                val backoffMs = AdaptiveQueuePolicy.computeBackoffMs(1, outcome.retryAfterSeconds, jitterFraction = 0.08)
+                val until = now + backoffMs
+                runCatching {
+                    repo.db.rateLimitDao().upsert(
+                        app.arsumind.android.data.RateLimitEntity(
+                            quotaGroup = candidate.quotaGroup,
+                            resetAtMillis = until,
+                            cooldownUntilMillis = until,
+                            updatedAtMillis = now
+                        )
+                    )
+                }
+            }
             repo.db.modelDao().updateHealth(
                 providerId = candidate.providerId,
                 modelId = candidate.modelId,
-                status = outcome.healthStatus.name,
+                status = statusToSave.name,
                 testedAt = now,
                 error = outcome.errorSummary.take(240),
                 latencyMs = outcome.latencyMs,
@@ -437,14 +489,17 @@ class ModelHealthTester(private val repo: ArsuRepository) {
         }
 
         var tested = 0
+        var skipped = 0
         var working = 0
         var rateLimited = 0
         var unavailable = 0
         var failed = 0
         var latencySum = 0L
         var latencyCount = 0
+        var nextRetry: Long? = null
         val pausedQuotas = mutableSetOf<String>()
         val invalidKeys = mutableSetOf<String>()
+        val adaptivePaceByQuota = mutableMapOf<String, Long>()
 
         _progress.value = ModelTestProgress(
             isRunning = true,
@@ -457,27 +512,44 @@ class ModelHealthTester(private val repo: ArsuRepository) {
             while (paused && !cancelled) delay(250)
             if (cancelled) break
 
-
             _progress.update {
-                it.copy(currentProvider = c.providerName, currentModelId = c.modelId, testedCount = tested)
+                it.copy(currentProvider = c.providerName, currentModelId = c.modelId, testedCount = tested, skippedCount = skipped)
             }
 
             var result: SingleModelTestOutcome? = null
+            var lastQuotaGroup = c.quotaGroup
             for (route in groups.getValue(c.providerId to c.modelId)) {
                 if (cancelled) break
+                lastQuotaGroup = route.quotaGroup
                 if (route.credentialId in invalidKeys || route.quotaGroup in pausedQuotas ||
                     (route.cooldownUntilMillis ?: 0L) > System.currentTimeMillis()) continue
+
                 val probe = testSingleCandidate(route, allowUnapprovedLimitedFree, mode)
                 result = probe
+                val prevPace = adaptivePaceByQuota[route.quotaGroup] ?: AdaptiveQueuePolicy.BASE_PACE_MS
                 when (probe.healthStatus) {
                     ModelHealthStatus.INVALID_CREDENTIALS -> invalidKeys.add(route.credentialId)
-                    ModelHealthStatus.RATE_LIMITED -> pausedQuotas.add(route.quotaGroup)
+                    ModelHealthStatus.RATE_LIMITED -> {
+                        pausedQuotas.add(route.quotaGroup)
+                        adaptivePaceByQuota[route.quotaGroup] = AdaptiveQueuePolicy.nextAdaptivePaceMs(prevPace, hadRateLimit = true)
+                        val retryAt = System.currentTimeMillis() + AdaptiveQueuePolicy.computeBackoffMs(1, probe.retryAfterSeconds, 0.08)
+                        nextRetry = if (nextRetry == null) retryAt else minOf(nextRetry!!, retryAt)
+                    }
+                    ModelHealthStatus.WORKING -> {
+                        adaptivePaceByQuota[route.quotaGroup] = AdaptiveQueuePolicy.nextAdaptivePaceMs(prevPace, hadRateLimit = false)
+                        break
+                    }
                     ModelHealthStatus.ACCESS_DENIED, ModelHealthStatus.FAILED -> Unit
                     else -> break
                 }
                 if (probe.pauseNetworkAll) break
             }
-            val outcome = result ?: continue
+            val outcome = result
+            if (outcome == null) {
+                skipped++
+                _progress.update { it.copy(skippedCount = skipped, nextRetryMillis = nextRetry) }
+                continue
+            }
             tested++
             outcome.latencyMs?.let {
                 if (outcome.healthStatus == ModelHealthStatus.WORKING) {
@@ -497,11 +569,13 @@ class ModelHealthTester(private val repo: ArsuRepository) {
             _progress.update {
                 it.copy(
                     testedCount = tested,
+                    skippedCount = skipped,
                     workingCount = working,
                     rateLimitedCount = rateLimited,
                     unavailableCount = unavailable,
                     failedCount = failed,
-                    avgLatencyMs = if (latencyCount > 0) latencySum / latencyCount else null
+                    avgLatencyMs = if (latencyCount > 0) latencySum / latencyCount else null,
+                    nextRetryMillis = nextRetry
                 )
             }
             if (outcome.pauseNetworkAll) {
@@ -510,15 +584,18 @@ class ModelHealthTester(private val repo: ArsuRepository) {
                 }
                 return@withContext
             }
-            delay(200)
+            delay(adaptivePaceByQuota[lastQuotaGroup] ?: AdaptiveQueuePolicy.BASE_PACE_MS)
         }
 
         val avgStr = if (latencyCount > 0) " · Avg ${latencySum / latencyCount}ms" else ""
+        val remaining = (unique.size - tested).coerceAtLeast(0)
         _progress.update {
             it.copy(
                 isRunning = false,
                 isPaused = false,
-                lastSummary = "Tested $tested/${unique.size} · Skipped ${unique.size - tested} · Working: $working · Rate-limited: $rateLimited · Unavail: $unavailable · Failed: $failed$avgStr"
+                skippedCount = remaining,
+                nextRetryMillis = nextRetry,
+                lastSummary = "Tested $tested/${unique.size} · Remaining $remaining · Working: $working · Rate-limited: $rateLimited · Unavail: $unavailable · Failed: $failed$avgStr"
             )
         }
     }
