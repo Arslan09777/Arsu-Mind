@@ -53,6 +53,16 @@ class AppContainer(context: Context) {
         BackupService(it, attachmentStore, preferencesStore)
     }
 
+    val fileManager = app.arsumind.android.core.tools.FileGenerationManager(appContext, database)
+
+    private val _modelAccessPolicy = MutableStateFlow(app.arsumind.android.domain.ModelAccessPolicy())
+    val modelAccessPolicy: StateFlow<app.arsumind.android.domain.ModelAccessPolicy> = _modelAccessPolicy.asStateFlow()
+
+    fun updateModelAccessPolicy(policy: app.arsumind.android.domain.ModelAccessPolicy) {
+        _modelAccessPolicy.value = policy
+        scope.launch { preferencesStore.updateModelAccessPolicy(policy) }
+    }
+
     // Strict Free Mode ALWAYS defaults ON at every app launch (never persisted OFF).
     private val _strictFreeEnabled = MutableStateFlow(true)
     val strictFreeEnabled: StateFlow<Boolean> = _strictFreeEnabled.asStateFlow()
@@ -63,6 +73,13 @@ class AppContainer(context: Context) {
     }
 
     init {
+        scope.launch {
+            runCatching {
+                preferencesStore.preferencesFlow.collect { prefs ->
+                    _modelAccessPolicy.value = prefs.modelAccessPolicy
+                }
+            }
+        }
         repository?.let { repo ->
             scope.launch {
                 repo.ensureDefaultProvidersSeeded()

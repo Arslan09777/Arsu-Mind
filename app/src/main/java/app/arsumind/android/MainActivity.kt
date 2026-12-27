@@ -81,9 +81,13 @@ import app.arsumind.android.feature.keys.ApiKeysScreen
 import app.arsumind.android.feature.models.ModelsScreen
 import app.arsumind.android.feature.settings.SettingsScreen
 import app.arsumind.android.feature.usage.UsageScreen
+import app.arsumind.android.feature.files.FilesScreen
+import app.arsumind.android.feature.tools.ToolsScreen
 import app.arsumind.android.feature.welcome.LanguageSelectorScreen
 import app.arsumind.android.feature.welcome.ProviderSetupWizardScreen
 import app.arsumind.android.feature.welcome.WelcomeScreen
+import androidx.compose.material.icons.rounded.Build
+import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
@@ -97,6 +101,8 @@ private enum class AppRoute {
     SEARCH,
     ARCHIVED,
     TRASH,
+    TOOLS,
+    FILES,
     MODELS,
     API_KEYS,
     USAGE,
@@ -369,7 +375,8 @@ private fun MainAppShell(
                     onOpenModelsManager = { route = AppRoute.MODELS },
                     onOpenSettings = { route = AppRoute.SETTINGS },
                     onOpenApiKeys = { route = AppRoute.API_KEYS },
-                    onOpenSearch = { route = AppRoute.SEARCH }
+                    onOpenSearch = { route = AppRoute.SEARCH },
+                    fileManager = container.fileManager
                 )
 
                 AppRoute.SEARCH -> HistorySearchScreen(
@@ -414,6 +421,22 @@ private fun MainAppShell(
                 )
 
                 AppRoute.USAGE -> UsageScreen(
+                    container = container,
+                    onBack = { route = AppRoute.CHAT }
+                )
+
+                AppRoute.TOOLS -> ToolsScreen(
+                    container = container,
+                    language = lang,
+                    onOpenFiles = { route = AppRoute.FILES },
+                    onStartChatWithPrompt = { prompt ->
+                        chatViewModel.updateDraft(prompt)
+                        route = AppRoute.CHAT
+                    },
+                    onBack = { route = AppRoute.CHAT }
+                )
+
+                AppRoute.FILES -> FilesScreen(
                     container = container,
                     onBack = { route = AppRoute.CHAT }
                 )
@@ -522,6 +545,8 @@ private fun AppDrawerContent(
         HorizontalDivider(color = colors.divider, modifier = Modifier.padding(vertical = 6.dp, horizontal = 16.dp))
         DrawerItemRow(Icons.Rounded.Archive, s.navArchived, { onNavigate(AppRoute.ARCHIVED) })
         DrawerItemRow(Icons.Rounded.Delete, s.navTrash, { onNavigate(AppRoute.TRASH) })
+        DrawerItemRow(Icons.Rounded.Build, "ARSU Tools", { onNavigate(AppRoute.TOOLS) }, accent = colors.cyanFocus)
+        DrawerItemRow(Icons.Rounded.Folder, "ARSU Files", { onNavigate(AppRoute.FILES) })
         DrawerItemRow(Icons.Rounded.Memory, s.navModels, { onNavigate(AppRoute.MODELS) })
         DrawerItemRow(Icons.Rounded.Key, s.navApiKeys, { onNavigate(AppRoute.API_KEYS) })
         DrawerItemRow(Icons.Rounded.BarChart, s.navUsage, { onNavigate(AppRoute.USAGE) })

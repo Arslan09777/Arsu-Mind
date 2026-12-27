@@ -597,6 +597,7 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
                     includesContextHistory = historyMessages.isNotEmpty(),
                     hasAttachments = attachments.isNotEmpty(),
                     paidConfirmedByUserOnce = paidConfirmedOnce,
+                    policy = container.modelAccessPolicy.value,
                     nowMillis = now
                 )
 

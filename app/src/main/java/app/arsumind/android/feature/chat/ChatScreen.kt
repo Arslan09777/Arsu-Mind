@@ -127,7 +127,8 @@ fun ChatScreen(
     onOpenModelsManager: () -> Unit,
     onOpenSettings: () -> Unit,
     onOpenApiKeys: () -> Unit,
-    onOpenSearch: () -> Unit = {}
+    onOpenSearch: () -> Unit = {},
+    fileManager: app.arsumind.android.core.tools.FileGenerationManager? = null
 ) {
     val state by viewModel.uiState.collectAsState()
     val strictFree by viewModel.strictFreeEnabled.collectAsState()
@@ -366,37 +367,61 @@ fun ChatScreen(
                                 },
                                 onExportPdf = {
                                     scope.launch {
-                                        DocumentExporter.exportPdfToShareUri(
-                                            context = context,
-                                            title = state.chatTitle.ifBlank { "ARSU Mind Report" },
-                                            content = msg.content
-                                        ).onSuccess { uri ->
-                                            val send = Intent(Intent.ACTION_SEND).apply {
-                                                type = "application/pdf"
-                                                putExtra(Intent.EXTRA_STREAM, uri)
-                                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                            }
-                                            context.startActivity(Intent.createChooser(send, s.exportPdf))
-                                        }.onFailure { err ->
-                                            snackbar.showSnackbar("PDF export failed: ${err.message ?: "error"}")
+                                        val title = state.chatTitle.ifBlank { "ARSU Mind Report" }
+                                        if (fileManager != null) {
+                                            fileManager.savePdfFromMarkdown(title, msg.content, state.chatId, msg.id)
+                                                .onSuccess { entity ->
+                                                    snackbar.showSnackbar("Saved ${entity.name} to ARSU Files")
+                                                    fileManager.shareIntent(entity).onSuccess {
+                                                        context.startActivity(Intent.createChooser(it, s.exportPdf))
+                                                    }
+                                                }
+                                                .onFailure { err ->
+                                                    snackbar.showSnackbar("PDF export failed: ${err.message ?: "error"}")
+                                                }
+                                        } else {
+                                            DocumentExporter.exportPdfToShareUri(context, title, msg.content)
+                                                .onSuccess { uri ->
+                                                    val send = Intent(Intent.ACTION_SEND).apply {
+                                                        type = "application/pdf"
+                                                        putExtra(Intent.EXTRA_STREAM, uri)
+                                                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                                    }
+                                                    context.startActivity(Intent.createChooser(send, s.exportPdf))
+                                                }
+                                                .onFailure { err ->
+                                                    snackbar.showSnackbar("PDF export failed: ${err.message ?: "error"}")
+                                                }
                                         }
                                     }
                                 },
                                 onExportCsv = {
                                     scope.launch {
-                                        DocumentExporter.exportCsvToShareUri(
-                                            context = context,
-                                            title = state.chatTitle.ifBlank { "ARSU Mind Table" },
-                                            markdown = msg.content
-                                        ).onSuccess { uri ->
-                                            val send = Intent(Intent.ACTION_SEND).apply {
-                                                type = "text/csv"
-                                                putExtra(Intent.EXTRA_STREAM, uri)
-                                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                            }
-                                            context.startActivity(Intent.createChooser(send, s.exportExcelCsv))
-                                        }.onFailure { err ->
-                                            snackbar.showSnackbar("Excel/CSV export failed: ${err.message ?: "error"}")
+                                        val title = state.chatTitle.ifBlank { "ARSU Mind Sheet" }
+                                        if (fileManager != null) {
+                                            fileManager.saveXlsxFromMarkdown(title, msg.content, state.chatId, msg.id)
+                                                .onSuccess { entity ->
+                                                    snackbar.showSnackbar("Saved ${entity.name} to ARSU Files")
+                                                    fileManager.shareIntent(entity).onSuccess {
+                                                        context.startActivity(Intent.createChooser(it, entity.name))
+                                                    }
+                                                }
+                                                .onFailure { err ->
+                                                    snackbar.showSnackbar("Excel export failed: ${err.message ?: "error"}")
+                                                }
+                                        } else {
+                                            DocumentExporter.exportCsvToShareUri(context, title, msg.content)
+                                                .onSuccess { uri ->
+                                                    val send = Intent(Intent.ACTION_SEND).apply {
+                                                        type = "text/csv"
+                                                        putExtra(Intent.EXTRA_STREAM, uri)
+                                                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                                    }
+                                                    context.startActivity(Intent.createChooser(send, s.exportExcelCsv))
+                                                }
+                                                .onFailure { err ->
+                                                    snackbar.showSnackbar("Excel export failed: ${err.message ?: "error"}")
+                                                }
                                         }
                                     }
                                 },

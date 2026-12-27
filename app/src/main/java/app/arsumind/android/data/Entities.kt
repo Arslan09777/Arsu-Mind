@@ -92,7 +92,23 @@ data class ModelEntity(
     val isFavorite: Boolean = false,
     val isRetired: Boolean = false,
     val isManual: Boolean = false,
-    val updatedAtMillis: Long = 0L
+    val updatedAtMillis: Long = 0L,
+    val healthStatus: String = "NOT_TESTED",
+    val lastTestedMillis: Long? = null,
+    val lastTestError: String = "",
+    val lastLatencyMs: Long? = null,
+    val lastFirstTokenMs: Long? = null,
+    val successCount: Int = 0,
+    val failureCount: Int = 0,
+    val isHidden: Boolean = false,
+    val isPinned: Boolean = false,
+    val inMyModels: Boolean = true,
+    val allowInAuto: Boolean = true,
+    val customDisplayName: String? = null,
+    val capabilitiesCsv: String = "CHAT",
+    val userApprovedLimitedFree: Boolean = false,
+    val supportsStructuredOutput: Boolean = false,
+    val supportsToolCalling: Boolean = false
 )
 
 @Serializable
@@ -208,4 +224,41 @@ data class RateLimitEntity(
     val resetAtMillis: Long? = null,
     val cooldownUntilMillis: Long? = null,
     val updatedAtMillis: Long
+)
+
+@Serializable
+@Entity(
+    tableName = "generated_files",
+    indices = [Index("chatId"), Index("category"), Index("deletedAtMillis")]
+)
+data class GeneratedFileEntity(
+    @PrimaryKey val id: String,
+    val chatId: String? = null,
+    val messageId: String? = null,
+    val parentFileId: String? = null,
+    val version: Int = 1,
+    val name: String,
+    val category: String, // EXCEL, PDF, WORD, PRESENTATION, IMAGE, CSV, CODE, ZIP
+    val mimeType: String,
+    val filePath: String,
+    val sizeBytes: Long,
+    val isFavorite: Boolean = false,
+    val deletedAtMillis: Long? = null,
+    val createdAtMillis: Long,
+    val updatedAtMillis: Long
+)
+
+@Serializable
+@Entity(tableName = "business_profiles")
+data class BusinessProfileEntity(
+    @PrimaryKey val id: String,
+    val name: String,
+    val phone: String = "",
+    val email: String = "",
+    val address: String = "",
+    val website: String = "",
+    val gstNumber: String = "",
+    val brandColorHex: String = "#A99BFF",
+    val isDefault: Boolean = false,
+    val createdAtMillis: Long
 )

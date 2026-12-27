@@ -11,8 +11,20 @@ enum class ProviderType(
     val privacyPolicyUrl: String,
     val revokeKeyUrl: String,
     val isCustom: Boolean = false,
-    val isFake: Boolean = false
+    val isFake: Boolean = false,
+    val isFreeDeveloperTier: Boolean = false,
+    val requiresApiKey: Boolean = true
 ) {
+    NVIDIA_NIM(
+        id = "nvidia_nim",
+        displayName = "NVIDIA NIM",
+        initials = "NV",
+        defaultBaseUrl = "https://integrate.api.nvidia.com/v1",
+        officialKeyUrl = "https://build.nvidia.com/settings/api-keys",
+        privacyPolicyUrl = "https://www.nvidia.com/en-us/about-nvidia/privacy-policy/",
+        revokeKeyUrl = "https://build.nvidia.com/settings/api-keys",
+        isFreeDeveloperTier = true
+    ),
     OPENROUTER(
         id = "openrouter",
         displayName = "OpenRouter",
@@ -20,7 +32,8 @@ enum class ProviderType(
         defaultBaseUrl = "https://openrouter.ai/api/v1",
         officialKeyUrl = "https://openrouter.ai/keys",
         privacyPolicyUrl = "https://openrouter.ai/privacy",
-        revokeKeyUrl = "https://openrouter.ai/keys"
+        revokeKeyUrl = "https://openrouter.ai/keys",
+        isFreeDeveloperTier = true
     ),
     GEMINI(
         id = "gemini",
@@ -29,7 +42,8 @@ enum class ProviderType(
         defaultBaseUrl = "https://generativelanguage.googleapis.com/v1beta",
         officialKeyUrl = "https://aistudio.google.com/apikey",
         privacyPolicyUrl = "https://ai.google.dev/gemini-api/terms",
-        revokeKeyUrl = "https://aistudio.google.com/apikey"
+        revokeKeyUrl = "https://aistudio.google.com/apikey",
+        isFreeDeveloperTier = true
     ),
     GROQ(
         id = "groq",
@@ -38,16 +52,8 @@ enum class ProviderType(
         defaultBaseUrl = "https://api.groq.com/openai/v1",
         officialKeyUrl = "https://console.groq.com/keys",
         privacyPolicyUrl = "https://groq.com/privacy-policy/",
-        revokeKeyUrl = "https://console.groq.com/keys"
-    ),
-    NVIDIA_NIM(
-        id = "nvidia_nim",
-        displayName = "NVIDIA NIM",
-        initials = "NV",
-        defaultBaseUrl = "https://integrate.api.nvidia.com/v1",
-        officialKeyUrl = "https://build.nvidia.com/settings/api-keys",
-        privacyPolicyUrl = "https://www.nvidia.com/en-us/about-nvidia/privacy-policy/",
-        revokeKeyUrl = "https://build.nvidia.com/settings/api-keys"
+        revokeKeyUrl = "https://console.groq.com/keys",
+        isFreeDeveloperTier = true
     ),
     DEEPSEEK(
         id = "deepseek",
@@ -57,6 +63,86 @@ enum class ProviderType(
         officialKeyUrl = "https://platform.deepseek.com/api_keys",
         privacyPolicyUrl = "https://cdn.deepseek.com/policies/en-US/deepseek-privacy-policy.html",
         revokeKeyUrl = "https://platform.deepseek.com/api_keys"
+    ),
+    CEREBRAS(
+        id = "cerebras",
+        displayName = "Cerebras",
+        initials = "CB",
+        defaultBaseUrl = "https://api.cerebras.ai/v1",
+        officialKeyUrl = "https://cloud.cerebras.ai/",
+        privacyPolicyUrl = "https://www.cerebras.ai/privacy-policy",
+        revokeKeyUrl = "https://cloud.cerebras.ai/",
+        isFreeDeveloperTier = true
+    ),
+    MISTRAL(
+        id = "mistral",
+        displayName = "Mistral AI",
+        initials = "MS",
+        defaultBaseUrl = "https://api.mistral.ai/v1",
+        officialKeyUrl = "https://console.mistral.ai/api-keys/",
+        privacyPolicyUrl = "https://mistral.ai/terms/#privacy-policy",
+        revokeKeyUrl = "https://console.mistral.ai/api-keys/",
+        isFreeDeveloperTier = true
+    ),
+    HUGGINGFACE(
+        id = "huggingface",
+        displayName = "Hugging Face",
+        initials = "HF",
+        defaultBaseUrl = "https://router.huggingface.co/v1",
+        officialKeyUrl = "https://huggingface.co/settings/tokens",
+        privacyPolicyUrl = "https://huggingface.co/privacy",
+        revokeKeyUrl = "https://huggingface.co/settings/tokens",
+        isFreeDeveloperTier = true
+    ),
+    GITHUB_MODELS(
+        id = "github_models",
+        displayName = "GitHub Models",
+        initials = "GH",
+        defaultBaseUrl = "https://models.inference.ai.azure.com",
+        officialKeyUrl = "https://github.com/settings/tokens",
+        privacyPolicyUrl = "https://docs.github.com/en/site-policy/privacy-policies/github-general-privacy-statement",
+        revokeKeyUrl = "https://github.com/settings/tokens",
+        isFreeDeveloperTier = true
+    ),
+    TOGETHER(
+        id = "together",
+        displayName = "Together AI",
+        initials = "TG",
+        defaultBaseUrl = "https://api.together.xyz/v1",
+        officialKeyUrl = "https://api.together.ai/settings/api-keys",
+        privacyPolicyUrl = "https://www.together.ai/privacy",
+        revokeKeyUrl = "https://api.together.ai/settings/api-keys",
+        isFreeDeveloperTier = true
+    ),
+    OPENAI(
+        id = "openai",
+        displayName = "OpenAI",
+        initials = "OA",
+        defaultBaseUrl = "https://api.openai.com/v1",
+        officialKeyUrl = "https://platform.openai.com/api-keys",
+        privacyPolicyUrl = "https://openai.com/policies/privacy-policy/",
+        revokeKeyUrl = "https://platform.openai.com/api-keys"
+    ),
+    ANTHROPIC(
+        id = "anthropic",
+        displayName = "Anthropic Claude",
+        initials = "CL",
+        defaultBaseUrl = "https://api.anthropic.com/v1",
+        officialKeyUrl = "https://console.anthropic.com/settings/keys",
+        privacyPolicyUrl = "https://www.anthropic.com/legal/privacy",
+        revokeKeyUrl = "https://console.anthropic.com/settings/keys"
+    ),
+    OLLAMA(
+        id = "ollama",
+        displayName = "Ollama",
+        initials = "OL",
+        defaultBaseUrl = "https://localhost:11434/v1",
+        officialKeyUrl = "https://ollama.com/download",
+        privacyPolicyUrl = "https://ollama.com/privacy",
+        revokeKeyUrl = "",
+        isCustom = true,
+        isFreeDeveloperTier = true,
+        requiresApiKey = false
     ),
     CUSTOM(
         id = "custom",
@@ -83,7 +169,7 @@ enum class ProviderType(
         fun fromId(id: String): ProviderType =
             entries.firstOrNull { it.id.equals(id, ignoreCase = true) } ?: CUSTOM
 
-        val realProviders: List<ProviderType> = listOf(OPENROUTER, GEMINI, GROQ, NVIDIA_NIM, DEEPSEEK, CUSTOM)
+        val realProviders: List<ProviderType> = entries.filter { !it.isFake }
     }
 }
 
@@ -95,6 +181,72 @@ enum class CostStatus {
     UNKNOWN,
     LOCAL
 }
+
+@Serializable
+enum class ModelHealthStatus {
+    WORKING,
+    TESTING,
+    NOT_TESTED,
+    RATE_LIMITED,
+    TEMP_UNAVAILABLE,
+    INVALID_CREDENTIALS,
+    ACCESS_DENIED,
+    UNSUPPORTED_CAPABILITY,
+    DEPRECATED,
+    FAILED,
+    PRICING_APPROVAL_REQUIRED,
+    HIDDEN;
+
+    val isEligibleForChatSelector: Boolean
+        get() = this == WORKING
+
+    val isUnavailableBucket: Boolean
+        get() = this == FAILED ||
+            this == TEMP_UNAVAILABLE ||
+            this == RATE_LIMITED ||
+            this == INVALID_CREDENTIALS ||
+            this == ACCESS_DENIED ||
+            this == UNSUPPORTED_CAPABILITY ||
+            this == DEPRECATED ||
+            this == PRICING_APPROVAL_REQUIRED
+}
+
+@Serializable
+enum class ModelCapabilityCategory {
+    CHAT,
+    VISION,
+    REASONING,
+    CODING,
+    EMBEDDINGS,
+    RERANKING,
+    TRANSLATION,
+    OCR,
+    SPEECH_TO_TEXT,
+    TEXT_TO_SPEECH,
+    IMAGE_GENERATION,
+    MODERATION,
+    AUDIO,
+    VIDEO,
+    SPECIALIZED;
+
+    val isChatCompatible: Boolean
+        get() = this == CHAT || this == VISION || this == REASONING || this == CODING || this == TRANSLATION
+}
+
+@Serializable
+data class ModelAccessPolicy(
+    val enableFreeModels: Boolean = true,
+    val enableLimitedFreeModels: Boolean = true,
+    val includeNvidiaNimModels: Boolean = true,
+    val includeFreeDeveloperApis: Boolean = true,
+    val autoModelDiscovery: Boolean = true,
+    val autoModelTesting: Boolean = true,
+    val showWorkingModelsOnly: Boolean = false,
+    val allowPaidModels: Boolean = false,
+    val allowPaidFallback: Boolean = false,
+    val allowUnknownCostModels: Boolean = false,
+    val selectedModelsOnlyRouting: Boolean = false
+)
 
 @Serializable
 enum class UsageSource {
@@ -159,8 +311,16 @@ data class ModelCapabilities(
     val supportsVision: Boolean = false,
     val supportsStreaming: Boolean = true,
     val supportsSystemRole: Boolean = true,
-    val isEmbeddingOnly: Boolean = false
-)
+    val isEmbeddingOnly: Boolean = false,
+    val supportsReasoning: Boolean = false,
+    val supportsCoding: Boolean = false,
+    val supportsStructuredOutput: Boolean = false,
+    val supportsToolCalling: Boolean = false,
+    val categories: Set<ModelCapabilityCategory> = setOf(ModelCapabilityCategory.CHAT)
+) {
+    val isChatCompatible: Boolean
+        get() = !isEmbeddingOnly && supportsText && categories.any { it.isChatCompatible }
+}
 
 @Serializable
 data class CostEvidence(
@@ -221,7 +381,15 @@ data class RouteCandidate(
     val recentSuccessRate: Double? = null,
     val avgFirstTokenMs: Double? = null,
     val cooldownUntilMillis: Long? = null,
-    val customHeaders: Map<String, String> = emptyMap()
+    val customHeaders: Map<String, String> = emptyMap(),
+    val healthStatus: ModelHealthStatus = ModelHealthStatus.NOT_TESTED,
+    val isHidden: Boolean = false,
+    val isPinned: Boolean = false,
+    val inMyModels: Boolean = true,
+    val modelAllowInAuto: Boolean = true,
+    val userApprovedLimitedFree: Boolean = false,
+    val lastTestedMillis: Long? = null,
+    val lastTestError: String = ""
 )
 
 data class ChatAttachmentInput(

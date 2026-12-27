@@ -101,6 +101,55 @@ interface ModelDao {
     @Query("UPDATE models SET isFavorite = :favorite WHERE providerId = :providerId AND modelId = :modelId")
     suspend fun setFavorite(providerId: String, modelId: String, favorite: Boolean)
 
+    @Query("UPDATE models SET isHidden = :hidden WHERE providerId = :providerId AND modelId = :modelId")
+    suspend fun setHidden(providerId: String, modelId: String, hidden: Boolean)
+
+    @Query("UPDATE models SET isPinned = :pinned WHERE providerId = :providerId AND modelId = :modelId")
+    suspend fun setPinned(providerId: String, modelId: String, pinned: Boolean)
+
+    @Query("UPDATE models SET inMyModels = :inMyModels WHERE providerId = :providerId AND modelId = :modelId")
+    suspend fun setInMyModels(providerId: String, modelId: String, inMyModels: Boolean)
+
+    @Query("UPDATE models SET allowInAuto = :allow WHERE providerId = :providerId AND modelId = :modelId")
+    suspend fun setAllowInAuto(providerId: String, modelId: String, allow: Boolean)
+
+    @Query("UPDATE models SET customDisplayName = :name WHERE providerId = :providerId AND modelId = :modelId")
+    suspend fun setCustomDisplayName(providerId: String, modelId: String, name: String?)
+
+    @Query("UPDATE models SET userApprovedLimitedFree = :approved WHERE providerId = :providerId AND modelId = :modelId")
+    suspend fun setUserApprovedLimitedFree(providerId: String, modelId: String, approved: Boolean)
+
+    @Query("UPDATE models SET userApprovedLimitedFree = :approved WHERE providerId = :providerId")
+    suspend fun setProviderLimitedFreeApproved(providerId: String, approved: Boolean)
+
+    @Query(
+        "UPDATE models SET healthStatus = :status, lastTestedMillis = :testedAt, " +
+            "lastTestError = :error, lastLatencyMs = :latencyMs, lastFirstTokenMs = :firstTokenMs, " +
+            "successCount = successCount + :incSuccess, failureCount = failureCount + :incFailure, " +
+            "supportsVision = :supportsVision, supportsStructuredOutput = :supportsStructured, " +
+            "supportsToolCalling = :supportsTools WHERE providerId = :providerId AND modelId = :modelId"
+    )
+    suspend fun updateHealth(
+        providerId: String,
+        modelId: String,
+        status: String,
+        testedAt: Long,
+        error: String,
+        latencyMs: Long?,
+        firstTokenMs: Long?,
+        incSuccess: Int,
+        incFailure: Int,
+        supportsVision: Boolean,
+        supportsStructured: Boolean,
+        supportsTools: Boolean
+    )
+
+    @Query("UPDATE models SET isHidden = 0 WHERE isRetired = 0")
+    suspend fun restoreAllHidden()
+
+    @Query("DELETE FROM models WHERE providerId = :providerId AND modelId = :modelId")
+    suspend fun deleteLocalModel(providerId: String, modelId: String)
+
     @Query("UPDATE models SET isRetired = 1 WHERE providerId = :providerId AND isManual = 0 AND modelId NOT IN (:activeIds)")
     suspend fun markRetiredNotIn(providerId: String, activeIds: List<String>)
 }
@@ -291,4 +340,61 @@ interface RateLimitDao {
 
     @Query("DELETE FROM rate_limits")
     suspend fun clearAll()
+}
+
+@Dao
+interface GeneratedFileDao {
+    @Query("SELECT * FROM generated_files WHERE deletedAtMillis IS NULL ORDER BY updatedAtMillis DESC")
+    fun observeActive(): Flow<List<GeneratedFileEntity>>
+
+    @Query("SELECT * FROM generated_files WHERE deletedAtMillis IS NOT NULL ORDER BY deletedAtMillis DESC")
+    fun observeTrash(): Flow<List<GeneratedFileEntity>>
+
+    @Query("SELECT * FROM generated_files WHERE chatId = :chatId AND deletedAtMillis IS NULL ORDER BY createdAtMillis ASC")
+    fun observeForChat(chatId: String): Flow<List<GeneratedFileEntity>>
+
+    @Query("SELECT * FROM generated_files WHERE id = :id")
+    suspend fun getById(id: String): GeneratedFileEntity?
+
+    @Query("SELECT * FROM generated_files WHERE parentFileId = :rootId OR id = :rootId ORDER BY version DESC")
+    suspend fun getVersions(rootId: String): List<GeneratedFileEntity>
+
+    @Query("SELECT * FROM generated_files WHERE deletedAtMillis IS NULL")
+    suspend fun getAllActive(): List<GeneratedFileEntity>
+
+    @Upsert
+    suspend fun upsert(entity: GeneratedFileEntity)
+
+    @Query("UPDATE generated_files SET name = :name, updatedAtMillis = :now WHERE id = :id")
+    suspend fun rename(id: String, name: String, now: Long)
+
+    @Query("UPDATE generated_files SET isFavorite = :fav, updatedAtMillis = :now WHERE id = :id")
+    suspend fun setFavorite(id: String, fav: Boolean, now: Long)
+
+    @Query("UPDATE generated_files SET deletedAtMillis = :now WHERE id = :id")
+    suspend fun moveToTrash(id: String, now: Long)
+
+    @Query("UPDATE generated_files SET deletedAtMillis = NULL WHERE id = :id")
+    suspend fun restoreFromTrash(id: String)
+
+    @Query("DELETE FROM generated_files WHERE id = :id")
+    suspend fun deletePermanent(id: String)
+}
+
+@Dao
+interface BusinessProfileDao {
+    @Query("SELECT * FROM business_profiles ORDER BY isDefault DESC, createdAtMillis DESC")
+    fun observeAll(): Flow<List<BusinessProfileEntity>>
+
+    @Query("SELECT * FROM business_profiles ORDER BY isDefault DESC, createdAtMillis DESC")
+    suspend fun getAll(): List<BusinessProfileEntity>
+
+    @Upsert
+    suspend fun upsert(entity: BusinessProfileEntity)
+
+    @Query("UPDATE business_profiles SET isDefault = 0")
+    suspend fun clearDefault()
+
+    @Query("DELETE FROM business_profiles WHERE id = :id")
+    suspend fun deleteById(id: String)
 }

@@ -84,6 +84,10 @@ class ArsuRepository(
     val models: Flow<List<ModelEntity>> = db.modelDao().observeAll()
     val costEvidence: Flow<List<CostEvidenceEntity>> = db.costEvidenceDao().observeAll()
     val rateLimits: Flow<List<RateLimitEntity>> = db.rateLimitDao().observeAll()
+    val generatedFiles: Flow<List<GeneratedFileEntity>> = db.generatedFileDao().observeActive()
+    val trashFiles: Flow<List<GeneratedFileEntity>> = db.generatedFileDao().observeTrash()
+    val businessProfiles: Flow<List<BusinessProfileEntity>> = db.businessProfileDao().observeAll()
+    val modelHealthTester = app.arsumind.android.domain.ModelHealthTester(this)
 
     fun observeAllRouteCandidates(): Flow<List<RouteCandidate>> = combine(
         providers,
@@ -149,6 +153,15 @@ class ArsuRepository(
                 val firstTokens = stats.mapNotNull { it.firstTokenMs }
                 val avgFt = if (firstTokens.isNotEmpty()) firstTokens.average() else null
 
+                val categories = model.capabilitiesCsv
+                    .split(',')
+                    .mapNotNull { runCatching { app.arsumind.android.domain.ModelCapabilityCategory.valueOf(it.trim()) }.getOrNull() }
+                    .toSet()
+                    .ifEmpty { setOf(app.arsumind.android.domain.ModelCapabilityCategory.CHAT) }
+                val health = runCatching {
+                    app.arsumind.android.domain.ModelHealthStatus.valueOf(model.healthStatus)
+                }.getOrDefault(app.arsumind.android.domain.ModelHealthStatus.NOT_TESTED)
+
                 out.add(
                     RouteCandidate(
                         providerId = prov.id,
@@ -160,11 +173,17 @@ class ArsuRepository(
                         vaultRef = cred.vaultRef,
                         quotaGroup = cred.quotaGroup,
                         modelId = model.modelId,
-                        modelDisplayName = model.displayName,
+                        modelDisplayName = model.customDisplayName?.takeIf { it.isNotBlank() } ?: model.displayName,
                         capabilities = ModelCapabilities(
                             supportsText = model.supportsText,
                             supportsVision = model.supportsVision,
-                            supportsStreaming = model.supportsStreaming
+                            supportsStreaming = model.supportsStreaming,
+                            supportsReasoning = app.arsumind.android.domain.ModelCapabilityCategory.REASONING in categories,
+                            supportsCoding = app.arsumind.android.domain.ModelCapabilityCategory.CODING in categories,
+                            supportsStructuredOutput = model.supportsStructuredOutput,
+                            supportsToolCalling = model.supportsToolCalling,
+                            isEmbeddingOnly = !model.supportsText || categories.none { it.isChatCompatible },
+                            categories = categories
                         ),
                         contextLimit = model.contextLimit,
                         costEvidence = evidence,
@@ -179,9 +198,17 @@ class ArsuRepository(
                         isFavorite = model.isFavorite,
                         isRetired = model.isRetired,
                         recentSuccessRate = successRate,
-                        avgFirstTokenMs = avgFt,
+                        avgFirstTokenMs = avgFt ?: model.lastFirstTokenMs?.toDouble(),
                         cooldownUntilMillis = rlMap[cred.quotaGroup]?.cooldownUntilMillis,
-                        customHeaders = customHeaders
+                        customHeaders = customHeaders,
+                        healthStatus = health,
+                        isHidden = model.isHidden,
+                        isPinned = model.isPinned,
+                        inMyModels = model.inMyModels,
+                        modelAllowInAuto = model.allowInAuto,
+                        userApprovedLimitedFree = model.userApprovedLimitedFree,
+                        lastTestedMillis = model.lastTestedMillis,
+                        lastTestError = model.lastTestError
                     )
                 )
             }
@@ -493,19 +520,36 @@ class ArsuRepository(
         val prevModels = db.modelDao().getForProvider(prov.id).associateBy { it.modelId }
         val modelEntities = models.map { m ->
             val prev = prevModels[m.modelId]
+            val capsCsv = m.capabilities.categories.joinToString(",") { it.name }.ifBlank { "CHAT" }
             ModelEntity(
                 providerId = prov.id,
                 modelId = m.modelId,
                 displayName = m.displayName,
                 supportsText = m.capabilities.supportsText,
-                supportsVision = m.capabilities.supportsVision,
+                supportsVision = m.capabilities.supportsVision || (prev?.supportsVision ?: false),
                 supportsStreaming = m.capabilities.supportsStreaming,
                 contextLimit = m.contextLimit,
                 costEvidenceId = m.costEvidence.id,
                 isFavorite = prev?.isFavorite ?: false,
                 isRetired = false,
                 isManual = prev?.isManual ?: false,
-                updatedAtMillis = now
+                updatedAtMillis = now,
+                healthStatus = prev?.healthStatus ?: "NOT_TESTED",
+                lastTestedMillis = prev?.lastTestedMillis,
+                lastTestError = prev?.lastTestError.orEmpty(),
+                lastLatencyMs = prev?.lastLatencyMs,
+                lastFirstTokenMs = prev?.lastFirstTokenMs,
+                successCount = prev?.successCount ?: 0,
+                failureCount = prev?.failureCount ?: 0,
+                isHidden = prev?.isHidden ?: false,
+                isPinned = prev?.isPinned ?: false,
+                inMyModels = prev?.inMyModels ?: m.capabilities.isChatCompatible,
+                allowInAuto = prev?.allowInAuto ?: m.capabilities.isChatCompatible,
+                customDisplayName = prev?.customDisplayName,
+                capabilitiesCsv = capsCsv,
+                userApprovedLimitedFree = prev?.userApprovedLimitedFree ?: false,
+                supportsStructuredOutput = m.capabilities.supportsStructuredOutput,
+                supportsToolCalling = m.capabilities.supportsToolCalling
             )
         }
         db.modelDao().upsertAll(modelEntities)

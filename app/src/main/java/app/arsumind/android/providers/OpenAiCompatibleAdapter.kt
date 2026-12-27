@@ -13,6 +13,7 @@ import app.arsumind.android.domain.CostStatus
 import app.arsumind.android.domain.CredentialStatus
 import app.arsumind.android.domain.MessageRole
 import app.arsumind.android.domain.ModelCapabilities
+import app.arsumind.android.domain.ModelCapabilityCategory
 import app.arsumind.android.domain.NormalizedApiError
 import app.arsumind.android.domain.ProviderType
 import app.arsumind.android.domain.StreamEvent
@@ -310,24 +311,98 @@ class OpenAiCompatibleAdapter(
 
     override fun getCapabilities(providerType: ProviderType, modelId: String): ModelCapabilities {
         val lower = modelId.lowercase()
-        val isEmbedding = lower.contains("embed") || lower.contains("whisper") || lower.contains("tts") || lower.contains("moderation") || lower.contains("rerank")
-        val vision = lower.contains("vision") ||
-            lower.contains("vl") ||
-            lower.contains("llava") ||
-            lower.contains("pixtral") ||
-            lower.contains("llama-4-scout") ||
-            lower.contains("llama-4-maverick") ||
-            lower.contains("llama-3.2-11b-vision") ||
-            lower.contains("llama-3.2-90b-vision") ||
-            lower.contains("gemma-3") ||
-            lower.contains("gemini") ||
-            lower.contains("gpt-4o")
+        val categories = mutableSetOf<ModelCapabilityCategory>()
+        val isEmbedding = lower.contains("embed") || lower.contains("bge-") || lower.contains("e5-") || lower.contains("nv-embed")
+        val isRerank = lower.contains("rerank")
+        val isModeration = lower.contains("moderation") || lower.contains("guard") || lower.contains("safety") || lower.contains("shieldgemma")
+        val isStt = lower.contains("whisper") || lower.contains("asr") || lower.contains("parakeet") || lower.contains("stt")
+        val isTts = lower.contains("tts") || lower.contains("fastpitch") || lower.contains("hifigan") || lower.contains("kokoro")
+        val isImageGen = lower.contains("flux") || lower.contains("stable-diffusion") || lower.contains("sdxl") || lower.contains("dall-e") || lower.contains("imagen") || lower.contains("edify")
+        val isOcr = lower.contains("ocr") || lower.contains("paddle") || lower.contains("got-") || lower.contains("trocr")
+        val isVideo = lower.contains("video") || lower.contains("sora") || lower.contains("veo") || lower.contains("cosmos")
+        val isAudio = lower.contains("audio") || lower.contains("lyria") || lower.contains("music")
+
+        if (isEmbedding) categories.add(ModelCapabilityCategory.EMBEDDINGS)
+        if (isRerank) categories.add(ModelCapabilityCategory.RERANKING)
+        if (isModeration) categories.add(ModelCapabilityCategory.MODERATION)
+        if (isStt) categories.add(ModelCapabilityCategory.SPEECH_TO_TEXT)
+        if (isTts) categories.add(ModelCapabilityCategory.TEXT_TO_SPEECH)
+        if (isImageGen) categories.add(ModelCapabilityCategory.IMAGE_GENERATION)
+        if (isOcr) categories.add(ModelCapabilityCategory.OCR)
+        if (isVideo) categories.add(ModelCapabilityCategory.VIDEO)
+        if (isAudio) categories.add(ModelCapabilityCategory.AUDIO)
+
+        val nonChatOnly = isEmbedding || isRerank || isModeration || isStt || isTts || isImageGen || isVideo
+        val isVision = !nonChatOnly && (
+            lower.contains("vision") ||
+                lower.contains("-vl") ||
+                lower.contains("_vl") ||
+                lower.contains("vl-") ||
+                lower.contains("vlm") ||
+                lower.contains("llava") ||
+                lower.contains("pixtral") ||
+                lower.contains("neva") ||
+                lower.contains("vila") ||
+                lower.contains("llama-4-scout") ||
+                lower.contains("llama-4-maverick") ||
+                lower.contains("llama-3.2-11b-vision") ||
+                lower.contains("llama-3.2-90b-vision") ||
+                lower.contains("gemma-3") ||
+                lower.contains("gemini") ||
+                lower.contains("gpt-4o") ||
+                lower.contains("gpt-4.1") ||
+                lower.contains("qwen2.5-vl") ||
+                lower.contains("qwen3-vl") ||
+                lower.contains("paligemma")
+            )
+        val isReasoning = !nonChatOnly && (
+            lower.contains("r1") ||
+                lower.contains("reason") ||
+                lower.contains("think") ||
+                lower.contains("o1") ||
+                lower.contains("o3") ||
+                lower.contains("qwq") ||
+                lower.contains("nemotron") ||
+                lower.contains("magistral")
+            )
+        val isCoding = !nonChatOnly && (
+            lower.contains("coder") ||
+                lower.contains("code") ||
+                lower.contains("codestral") ||
+                lower.contains("starcoder") ||
+                lower.contains("devstral") ||
+                lower.contains("deepseek")
+            )
+        val isTranslation = !nonChatOnly && (lower.contains("translate") || lower.contains("nllb") || lower.contains("riva"))
+
+        if (!nonChatOnly) {
+            categories.add(ModelCapabilityCategory.CHAT)
+            if (isVision) categories.add(ModelCapabilityCategory.VISION)
+            if (isReasoning) categories.add(ModelCapabilityCategory.REASONING)
+            if (isCoding) categories.add(ModelCapabilityCategory.CODING)
+            if (isTranslation) categories.add(ModelCapabilityCategory.TRANSLATION)
+        }
+        if (categories.isEmpty()) categories.add(ModelCapabilityCategory.SPECIALIZED)
+
+        val supportsTools = !nonChatOnly && (
+            lower.contains("llama-3") || lower.contains("llama-4") ||
+                lower.contains("gpt-") || lower.contains("mistral") ||
+                lower.contains("qwen") || lower.contains("nemotron") ||
+                lower.contains("gemini") || lower.contains("claude") ||
+                lower.contains("deepseek")
+            )
+
         return ModelCapabilities(
-            supportsText = !isEmbedding,
-            supportsVision = vision && !isEmbedding,
-            supportsStreaming = !isEmbedding,
+            supportsText = !nonChatOnly,
+            supportsVision = isVision,
+            supportsStreaming = !nonChatOnly,
             supportsSystemRole = true,
-            isEmbeddingOnly = isEmbedding
+            isEmbeddingOnly = nonChatOnly,
+            supportsReasoning = isReasoning,
+            supportsCoding = isCoding,
+            supportsStructuredOutput = !nonChatOnly,
+            supportsToolCalling = supportsTools,
+            categories = categories
         )
     }
 
@@ -387,26 +462,74 @@ class OpenAiCompatibleAdapter(
                 }
             }
 
-            ProviderType.GROQ -> ProviderCostClassification(
-                // Groq free tier enforces hard rate limits (429) on free accounts; still conservative unless explicitly verified
-                status = CostStatus.LIMITED_FREE,
-                hardStopVerified = false,
-                hasPaidExtrasRisk = false,
-                notes = "Verify Groq account tier (free vs Developer billing) before allowing under Strict Free."
-            )
-
             ProviderType.NVIDIA_NIM -> ProviderCostClassification(
                 status = CostStatus.LIMITED_FREE,
                 hardStopVerified = false,
                 hasPaidExtrasRisk = false,
-                notes = "NVIDIA NIM trial credits are limited, not always-free."
+                notes = "NVIDIA NIM developer quota is limited/rate-limited. Use 'Review Access' to approve for your account."
+            )
+
+            ProviderType.GROQ -> ProviderCostClassification(
+                status = CostStatus.LIMITED_FREE,
+                hardStopVerified = false,
+                hasPaidExtrasRisk = false,
+                notes = "Groq free developer tier enforces rate limits (429). Approve Limited Free access for your account."
+            )
+
+            ProviderType.CEREBRAS -> ProviderCostClassification(
+                status = CostStatus.LIMITED_FREE,
+                hardStopVerified = false,
+                hasPaidExtrasRisk = false,
+                notes = "Cerebras free tier has daily/RPM caps. Approve Limited Free access for your account."
+            )
+
+            ProviderType.MISTRAL -> ProviderCostClassification(
+                status = CostStatus.LIMITED_FREE,
+                hardStopVerified = false,
+                hasPaidExtrasRisk = false,
+                notes = "Mistral Experiment plan is rate-limited. Verify billing settings before enabling."
+            )
+
+            ProviderType.HUGGINGFACE -> ProviderCostClassification(
+                status = CostStatus.LIMITED_FREE,
+                hardStopVerified = false,
+                hasPaidExtrasRisk = false,
+                notes = "Hugging Face Router provides limited free monthly credits."
+            )
+
+            ProviderType.GITHUB_MODELS -> ProviderCostClassification(
+                status = CostStatus.LIMITED_FREE,
+                hardStopVerified = false,
+                hasPaidExtrasRisk = false,
+                notes = "GitHub Models offers rate-limited developer prototyping quota."
+            )
+
+            ProviderType.TOGETHER -> ProviderCostClassification(
+                status = CostStatus.LIMITED_FREE,
+                hardStopVerified = false,
+                hasPaidExtrasRisk = false,
+                notes = "Together AI provides limited trial/free models; verify billing on account."
+            )
+
+            ProviderType.OPENAI, ProviderType.ANTHROPIC -> ProviderCostClassification(
+                status = CostStatus.PAID,
+                hardStopVerified = false,
+                hasPaidExtrasRisk = false,
+                notes = "Pay-per-use API. Disabled by default under Strict Free Mode."
+            )
+
+            ProviderType.OLLAMA -> ProviderCostClassification(
+                status = CostStatus.LOCAL,
+                hardStopVerified = true,
+                hasPaidExtrasRisk = false,
+                notes = "Self-hosted local Ollama instance."
             )
 
             ProviderType.DEEPSEEK -> ProviderCostClassification(
                 status = CostStatus.UNKNOWN,
                 hardStopVerified = false,
                 hasPaidExtrasRisk = false,
-                notes = "No verified free route evidence; blocked under Strict Free."
+                notes = "No verified free route evidence; pricing approval required."
             )
 
             ProviderType.CUSTOM -> ProviderCostClassification(

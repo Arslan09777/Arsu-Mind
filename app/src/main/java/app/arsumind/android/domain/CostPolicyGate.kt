@@ -29,7 +29,8 @@ enum class DenyReason {
     PAID_BLOCKED_STRICT_FREE,
     PAID_REQUIRES_MANUAL_CONFIRM,
     UNKNOWN_COST_BLOCKED,
-    FALLBACK_ARRAY_FORBIDDEN
+    FALLBACK_ARRAY_FORBIDDEN,
+    POLICY_BLOCKED_USER
 }
 
 data class GateRequestContext(
@@ -39,6 +40,7 @@ data class GateRequestContext(
     val hasAttachments: Boolean,
     val hasPaidFallbackPayload: Boolean = false,
     val paidConfirmedByUserOnce: Boolean = false,
+    val policy: ModelAccessPolicy = ModelAccessPolicy(),
     val nowMillis: Long = System.currentTimeMillis()
 )
 
@@ -52,7 +54,7 @@ object CostPolicyGate {
             )
         }
 
-        // 1. Enabled & model health checks.
+        // 1. Enabled, policy, hidden, capability & model health checks.
         if (!candidate.providerEnabled) {
             return GateDecision.Deny(DenyReason.PROVIDER_DISABLED, "Provider is disabled.")
         }
@@ -62,8 +64,46 @@ object CostPolicyGate {
         if (candidate.isRetired) {
             return GateDecision.Deny(DenyReason.MODEL_RETIRED, "Model is retired.")
         }
+        if (candidate.isHidden && ctx.isAutoMode) {
+            return GateDecision.Deny(DenyReason.NOT_ALLOWED_IN_AUTO, "Model is hidden by user.")
+        }
+        if (!candidate.providerType.isFake && !candidate.capabilities.isChatCompatible) {
+            return GateDecision.Deny(
+                DenyReason.VISION_UNSUPPORTED,
+                "${candidate.modelDisplayName} is a specialized non-chat model."
+            )
+        }
+        if (candidate.providerType == ProviderType.NVIDIA_NIM && !ctx.policy.includeNvidiaNimModels) {
+            return GateDecision.Deny(
+                DenyReason.NOT_ALLOWED_IN_AUTO,
+                "NVIDIA NIM models are disabled in Model Access Policy."
+            )
+        }
+        if (candidate.providerType.isFreeDeveloperTier &&
+            candidate.providerType != ProviderType.OPENROUTER &&
+            candidate.providerType != ProviderType.NVIDIA_NIM &&
+            !ctx.policy.includeFreeDeveloperApis &&
+            ctx.isAutoMode
+        ) {
+            return GateDecision.Deny(
+                DenyReason.NOT_ALLOWED_IN_AUTO,
+                "Free developer APIs are disabled in Model Access Policy."
+            )
+        }
         if (ctx.isAutoMode && !candidate.consent.allowInAuto && !candidate.providerType.isFake) {
             return GateDecision.Deny(DenyReason.NOT_ALLOWED_IN_AUTO, "Provider is not allowed in Smart Auto.")
+        }
+        if (ctx.isAutoMode && !candidate.modelAllowInAuto && !candidate.providerType.isFake) {
+            return GateDecision.Deny(DenyReason.NOT_ALLOWED_IN_AUTO, "Model is disabled for Smart Auto.")
+        }
+        if (ctx.isAutoMode && ctx.policy.selectedModelsOnlyRouting && !candidate.inMyModels && !candidate.providerType.isFake) {
+            return GateDecision.Deny(DenyReason.NOT_ALLOWED_IN_AUTO, "Model is not in My Models.")
+        }
+        if (ctx.isAutoMode && ctx.policy.showWorkingModelsOnly &&
+            candidate.healthStatus != ModelHealthStatus.WORKING &&
+            !candidate.providerType.isFake
+        ) {
+            return GateDecision.Deny(DenyReason.NOT_ALLOWED_IN_AUTO, "Model has not passed working health test yet.")
         }
 
         // 2. Explicit per-scope consent checks.
@@ -114,7 +154,7 @@ object CostPolicyGate {
         }
 
         // 7. Extra paid feature risk (paid search/image/cache/reasoning) blocks free path.
-        if (evidence.hasPaidExtrasRisk && (ctx.strictFreeEnabled || ctx.isAutoMode)) {
+        if (evidence.hasPaidExtrasRisk && (ctx.strictFreeEnabled || ctx.isAutoMode) && !ctx.policy.allowPaidModels) {
             return GateDecision.Deny(
                 reason = DenyReason.PAID_EXTRAS_RISK,
                 detail = "Model may incur paid extra feature charges.",
@@ -122,29 +162,44 @@ object CostPolicyGate {
             )
         }
 
-        // 8. Final status decision matrix.
+        // 8. Final status decision matrix honoring ModelAccessPolicy without silently removing protections.
         return when (evidence.status) {
             CostStatus.LOCAL -> GateDecision.Allow(candidate, CostStatus.LOCAL)
-            CostStatus.VERIFIED_FREE -> GateDecision.Allow(candidate, CostStatus.VERIFIED_FREE)
-            CostStatus.LIMITED_FREE -> {
-                if (evidence.hardStopVerified) {
-                    GateDecision.Allow(candidate, CostStatus.LIMITED_FREE)
+            CostStatus.VERIFIED_FREE -> {
+                if (ctx.policy.enableFreeModels) {
+                    GateDecision.Allow(candidate, CostStatus.VERIFIED_FREE)
                 } else {
-                    GateDecision.Deny(
+                    GateDecision.Deny(DenyReason.POLICY_BLOCKED_USER, "Free models are disabled in settings.", CostStatus.VERIFIED_FREE)
+                }
+            }
+            CostStatus.LIMITED_FREE -> {
+                when {
+                    evidence.hardStopVerified && ctx.policy.enableLimitedFreeModels ->
+                        GateDecision.Allow(candidate, CostStatus.LIMITED_FREE)
+                    candidate.userApprovedLimitedFree && ctx.policy.enableLimitedFreeModels ->
+                        GateDecision.Allow(candidate, CostStatus.LIMITED_FREE)
+                    ctx.policy.enableLimitedFreeModels && !ctx.strictFreeEnabled ->
+                        GateDecision.Allow(candidate, CostStatus.LIMITED_FREE)
+                    else -> GateDecision.Deny(
                         reason = DenyReason.LIMITED_FREE_WITHOUT_HARD_STOP,
-                        detail = "Limited free tier lacks verified hard stop.",
+                        detail = "This model has a limited free quota. Review access.",
                         status = CostStatus.LIMITED_FREE
                     )
                 }
             }
             CostStatus.PAID -> {
                 when {
-                    ctx.strictFreeEnabled || ctx.isAutoMode -> GateDecision.Deny(
+                    ctx.isAutoMode && !ctx.policy.allowPaidFallback -> GateDecision.Deny(
                         reason = DenyReason.PAID_BLOCKED_STRICT_FREE,
-                        detail = "Paid model blocked by Strict Free / Auto policy.",
+                        detail = "Paid model blocked in Smart Auto.",
                         status = CostStatus.PAID
                     )
-                    !ctx.paidConfirmedByUserOnce -> GateDecision.Deny(
+                    ctx.strictFreeEnabled && !ctx.policy.allowPaidModels -> GateDecision.Deny(
+                        reason = DenyReason.PAID_BLOCKED_STRICT_FREE,
+                        detail = "Paid model blocked by Strict Free policy.",
+                        status = CostStatus.PAID
+                    )
+                    !ctx.paidConfirmedByUserOnce && !ctx.policy.allowPaidModels -> GateDecision.Deny(
                         reason = DenyReason.PAID_REQUIRES_MANUAL_CONFIRM,
                         detail = "Explicit per-request confirmation required for paid call.",
                         status = CostStatus.PAID
@@ -152,11 +207,17 @@ object CostPolicyGate {
                     else -> GateDecision.Allow(candidate, CostStatus.PAID)
                 }
             }
-            CostStatus.UNKNOWN -> GateDecision.Deny(
-                reason = DenyReason.UNKNOWN_COST_BLOCKED,
-                detail = "Cost evidence is unknown. Request blocked.",
-                status = CostStatus.UNKNOWN
-            )
+            CostStatus.UNKNOWN -> {
+                if (ctx.policy.allowUnknownCostModels && !ctx.strictFreeEnabled) {
+                    GateDecision.Allow(candidate, CostStatus.UNKNOWN)
+                } else {
+                    GateDecision.Deny(
+                        reason = DenyReason.UNKNOWN_COST_BLOCKED,
+                        detail = "Cost evidence is unknown. Pricing approval required.",
+                        status = CostStatus.UNKNOWN
+                    )
+                }
+            }
         }
     }
 }

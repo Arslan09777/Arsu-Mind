@@ -9,6 +9,7 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import app.arsumind.android.core.design.AppLanguage
 import app.arsumind.android.core.design.ThemeMode
+import app.arsumind.android.domain.ModelAccessPolicy
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import kotlinx.serialization.Serializable
@@ -39,7 +40,9 @@ data class AppPreferences(
     val screenshotProtection: Boolean = false,
     val defaultMode: String = "AUTO",
     val defaultProviderId: String? = null,
-    val defaultModelId: String? = null
+    val defaultModelId: String? = null,
+    val modelAccessPolicy: ModelAccessPolicy = ModelAccessPolicy(),
+    val autoToolsEnabled: Boolean = true
 )
 
 class PreferencesStore(private val context: Context) {
@@ -54,6 +57,20 @@ class PreferencesStore(private val context: Context) {
     private val keyDefaultProvider = stringPreferencesKey("default_provider")
     private val keyDefaultModel = stringPreferencesKey("default_model")
 
+    // Model access policy keys
+    private val keyEnableFree = booleanPreferencesKey("policy_enable_free")
+    private val keyEnableLimitedFree = booleanPreferencesKey("policy_enable_limited_free")
+    private val keyIncludeNvidia = booleanPreferencesKey("policy_include_nvidia")
+    private val keyIncludeDevApis = booleanPreferencesKey("policy_include_dev_apis")
+    private val keyAutoDiscovery = booleanPreferencesKey("policy_auto_discovery")
+    private val keyAutoTesting = booleanPreferencesKey("policy_auto_testing")
+    private val keyShowWorkingOnly = booleanPreferencesKey("policy_show_working_only")
+    private val keyAllowPaid = booleanPreferencesKey("policy_allow_paid")
+    private val keyAllowPaidFallback = booleanPreferencesKey("policy_allow_paid_fallback")
+    private val keyAllowUnknownCost = booleanPreferencesKey("policy_allow_unknown_cost")
+    private val keySelectedOnlyRouting = booleanPreferencesKey("policy_selected_only_routing")
+    private val keyAutoTools = booleanPreferencesKey("auto_tools_enabled")
+
     val preferencesFlow: Flow<AppPreferences> = context.arsuDataStore.data.map { p ->
         val rawLang = p[keyLanguage]
         AppPreferences(
@@ -66,7 +83,21 @@ class PreferencesStore(private val context: Context) {
             screenshotProtection = p[keyScreenshotProtect] ?: false,
             defaultMode = p[keyDefaultMode] ?: "AUTO",
             defaultProviderId = p[keyDefaultProvider],
-            defaultModelId = p[keyDefaultModel]
+            defaultModelId = p[keyDefaultModel],
+            modelAccessPolicy = ModelAccessPolicy(
+                enableFreeModels = p[keyEnableFree] ?: true,
+                enableLimitedFreeModels = p[keyEnableLimitedFree] ?: true,
+                includeNvidiaNimModels = p[keyIncludeNvidia] ?: true,
+                includeFreeDeveloperApis = p[keyIncludeDevApis] ?: true,
+                autoModelDiscovery = p[keyAutoDiscovery] ?: true,
+                autoModelTesting = p[keyAutoTesting] ?: true,
+                showWorkingModelsOnly = p[keyShowWorkingOnly] ?: false,
+                allowPaidModels = p[keyAllowPaid] ?: false,
+                allowPaidFallback = p[keyAllowPaidFallback] ?: false,
+                allowUnknownCostModels = p[keyAllowUnknownCost] ?: false,
+                selectedModelsOnlyRouting = p[keySelectedOnlyRouting] ?: false
+            ),
+            autoToolsEnabled = p[keyAutoTools] ?: true
         )
     }
 
@@ -106,6 +137,26 @@ class PreferencesStore(private val context: Context) {
             if (providerId == null) it.remove(keyDefaultProvider) else it[keyDefaultProvider] = providerId
             if (modelId == null) it.remove(keyDefaultModel) else it[keyDefaultModel] = modelId
         }
+    }
+
+    suspend fun updateModelAccessPolicy(policy: ModelAccessPolicy) {
+        context.arsuDataStore.edit {
+            it[keyEnableFree] = policy.enableFreeModels
+            it[keyEnableLimitedFree] = policy.enableLimitedFreeModels
+            it[keyIncludeNvidia] = policy.includeNvidiaNimModels
+            it[keyIncludeDevApis] = policy.includeFreeDeveloperApis
+            it[keyAutoDiscovery] = policy.autoModelDiscovery
+            it[keyAutoTesting] = policy.autoModelTesting
+            it[keyShowWorkingOnly] = policy.showWorkingModelsOnly
+            it[keyAllowPaid] = policy.allowPaidModels
+            it[keyAllowPaidFallback] = policy.allowPaidFallback
+            it[keyAllowUnknownCost] = policy.allowUnknownCostModels
+            it[keySelectedOnlyRouting] = policy.selectedModelsOnlyRouting
+        }
+    }
+
+    suspend fun setAutoToolsEnabled(enabled: Boolean) {
+        context.arsuDataStore.edit { it[keyAutoTools] = enabled }
     }
 
     suspend fun applySafeSettings(snapshot: SafeSettingsSnapshot) {
