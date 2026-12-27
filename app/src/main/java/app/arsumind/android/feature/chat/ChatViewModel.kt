@@ -691,22 +691,30 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
                         return@launch
                     }
 
+                    val isHl = language == AppLanguage.HINGLISH
                     val detailedNotice = when {
                         allCandidates.isEmpty() ->
-                            "No models synced yet. Add an API key or tap Refresh in Models."
+                            if (isHl) "Abhi koi model nahi hai. API Keys add karo ya Models refresh karo."
+                            else "No models synced yet. Add an API key or tap Refresh in Models."
                         denials.any { it.second.reason == DenyReason.COOLDOWN_ACTIVE } &&
                             denials.all { it.second.reason == DenyReason.COOLDOWN_ACTIVE || it.second.reason == DenyReason.PAID_BLOCKED_STRICT_FREE || it.second.reason == DenyReason.UNKNOWN_COST_BLOCKED || it.second.reason == DenyReason.PAID_EXTRAS_RISK } ->
-                            denials.first { it.second.reason == DenyReason.COOLDOWN_ACTIVE }.second.detail
+                            if (isHl) "Provider ki temporary limit khatam ho gayi hai. Thodi der baad try karo."
+                            else denials.first { it.second.reason == DenyReason.COOLDOWN_ACTIVE }.second.detail
                         denials.any { it.second.reason == DenyReason.STALE_OR_MISSING_EVIDENCE } ->
-                            "Pricing check expired (>24h). Open Models and tap Refresh."
+                            if (isHl) "Pricing check purana ho gaya (>24h). Models mein jakar Refresh dabao."
+                            else "Pricing check expired (>24h). Open Models and tap Refresh."
                         denials.any { it.second.reason == DenyReason.NOT_ALLOWED_IN_AUTO } ->
-                            "Enabled provider is turned OFF for Smart Auto. Enable 'Allow in Auto' in API keys or pick a model manually."
+                            if (isHl) "Koi verified working model ready nahi hai. Drawer se 'Model Testing' kholo aur Start Testing dabao."
+                            else "No verified working model ready yet. Open 'Model Testing' from the menu and tap Start Testing."
                         denials.any { it.second.reason == DenyReason.LIMITED_FREE_WITHOUT_HARD_STOP } ->
-                            "Available models are limited-free without verified hard stop. Confirm free tier in Models or add OpenRouter."
+                            if (isHl) "Is model ka free quota limited hai. Models mein 'Review Access' check karo."
+                            else "This model has a limited free quota. Open Models and tap Review Access."
                         attachments.isNotEmpty() ->
-                            "No vision-capable free model available. Check API keys, image consent, or vision support."
+                            if (isHl) "Image support wala free working model available nahi hai."
+                            else "No vision-capable working free model available. Check API keys or image consent."
                         else ->
-                            "No free model available. Check API keys, pricing evidence, and provider consent."
+                            if (isHl) "Koi working free model available nahi hai. Model Testing run karo."
+                            else "No working free model available. Run Model Testing from the menu."
                     }
 
                     _uiState.update {

@@ -5,19 +5,42 @@ import app.arsumind.android.data.ArsuRepository
 import app.arsumind.android.providers.AdapterConfig
 import app.arsumind.android.providers.StreamChatRequest
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
+
+enum class TestingMode(val labelEn: String, val labelHl: String, val maxOutputTokens: Int) {
+    QUICK("Quick Test", "Quick Test", 32),
+    STANDARD("Standard Test", "Standard Test", 64),
+    FULL_CAPABILITY("Full Capability", "Full Test", 96)
+}
+
+data class ModelTestLogEntry(
+    val id: String = UUID.randomUUID().toString(),
+    val timestampMillis: Long = System.currentTimeMillis(),
+    val providerId: String,
+    val providerName: String,
+    val modelId: String,
+    val status: ModelHealthStatus,
+    val latencyMs: Long?,
+    val mode: TestingMode,
+    val note: String = ""
+)
 
 data class ModelTestProgress(
     val isRunning: Boolean = false,
     val isPaused: Boolean = false,
+    val mode: TestingMode = TestingMode.QUICK,
     val currentProvider: String = "",
     val currentModelId: String = "",
     val totalEligible: Int = 0,
@@ -26,6 +49,7 @@ data class ModelTestProgress(
     val rateLimitedCount: Int = 0,
     val unavailableCount: Int = 0,
     val failedCount: Int = 0,
+    val avgLatencyMs: Long? = null,
     val lastSummary: String = ""
 )
 
@@ -42,17 +66,24 @@ data class SingleModelTestOutcome(
 )
 
 /**
- * Controlled background Model Health Testing Engine.
- * - Executes 1 concurrent request per provider (never floods endpoints).
- * - Sends minimal non-sensitive prompt ("Reply only with OK.", maxOutputTokens = 32).
- * - Accepts ANY non-empty generated response as working.
- * - Never tests PAID, UNKNOWN, or unapproved LIMITED_FREE models unattended.
- * - Respects HTTP 429 Retry-After, pauses on offline, and never deletes model records.
+ * Shared, lifecycle-safe Model Health Testing Engine used by both automatic & manual testing.
+ * - Runs on its own SupervisorJob + Dispatchers.IO scope so navigating away from a screen
+ *   NEVER prematurely cancels an active testing queue.
+ * - Prevents duplicate concurrent queues via AtomicBoolean guard.
+ * - Tracks live measured progress, average latency, and test history.
+ * - Never tests PAID/UNKNOWN models unattended; Custom APIs bypass missing-pricing locks.
+ * - Respects HTTP 401/402/403/404/429/5xx/offline without deleting model records.
  */
 class ModelHealthTester(private val repo: ArsuRepository) {
 
+    private val runnerScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val runningFlag = AtomicBoolean(false)
+
     private val _progress = MutableStateFlow(ModelTestProgress())
     val progress: StateFlow<ModelTestProgress> = _progress.asStateFlow()
+
+    private val _history = MutableStateFlow<List<ModelTestLogEntry>>(emptyList())
+    val history: StateFlow<List<ModelTestLogEntry>> = _history.asStateFlow()
 
     @Volatile
     private var paused = false
@@ -60,7 +91,10 @@ class ModelHealthTester(private val repo: ArsuRepository) {
     @Volatile
     private var cancelled = false
 
+    @Volatile
     private var activeJob: Job? = null
+
+    fun isQueueRunning(): Boolean = runningFlag.get()
 
     fun pause() {
         paused = true
@@ -77,48 +111,119 @@ class ModelHealthTester(private val repo: ArsuRepository) {
         paused = false
         activeJob?.cancel()
         activeJob = null
-        _progress.update { it.copy(isRunning = false, isPaused = false, lastSummary = "Testing cancelled.") }
+        runningFlag.set(false)
+        _progress.update {
+            it.copy(
+                isRunning = false,
+                isPaused = false,
+                lastSummary = "Testing stopped."
+            )
+        }
+    }
+
+    fun clearHistory() {
+        _history.value = emptyList()
+    }
+
+    /**
+     * Launches a lifecycle-safe background testing queue.
+     * Returns false if a queue is already running (prevents duplicate testing jobs).
+     */
+    fun startQueue(
+        candidates: List<RouteCandidate>,
+        mode: TestingMode = TestingMode.QUICK,
+        allowUnapprovedLimitedFree: Boolean = false,
+        includeDeprecated: Boolean = false,
+        maxBudget: Int? = null
+    ): Boolean {
+        if (!runningFlag.compareAndSet(false, true)) return false
+        activeJob = runnerScope.launch {
+            try {
+                runQueueInternal(
+                    candidates = candidates,
+                    mode = mode,
+                    allowUnapprovedLimitedFree = allowUnapprovedLimitedFree,
+                    includeDeprecated = includeDeprecated,
+                    maxBudget = maxBudget
+                )
+            } finally {
+                runningFlag.set(false)
+                activeJob = null
+            }
+        }
+        return true
+    }
+
+    suspend fun runQueue(
+        candidates: List<RouteCandidate>,
+        allowUnapprovedLimitedFree: Boolean = false,
+        includeDeprecated: Boolean = false,
+        maxBudget: Int? = null,
+        mode: TestingMode = TestingMode.QUICK
+    ) {
+        if (!runningFlag.compareAndSet(false, true)) return
+        try {
+            runQueueInternal(candidates, mode, allowUnapprovedLimitedFree, includeDeprecated, maxBudget)
+        } finally {
+            runningFlag.set(false)
+        }
     }
 
     suspend fun testSingleCandidate(
         candidate: RouteCandidate,
-        allowUnapprovedLimitedFree: Boolean = false
+        allowUnapprovedLimitedFree: Boolean = false,
+        mode: TestingMode = TestingMode.QUICK
     ): SingleModelTestOutcome = withContext(Dispatchers.IO) {
         if (!candidate.capabilities.isChatCompatible) {
-            return@withContext SingleModelTestOutcome(
-                candidate.providerId, candidate.modelId, ModelHealthStatus.UNSUPPORTED_CAPABILITY,
-                null, null, "Specialized non-chat model."
+            return@withContext recordAndReturn(
+                candidate, mode,
+                SingleModelTestOutcome(
+                    candidate.providerId, candidate.modelId, ModelHealthStatus.UNSUPPORTED_CAPABILITY,
+                    null, null, "Specialized non-chat model."
+                )
             )
         }
         val ev = candidate.costEvidence
         if (!candidate.providerType.isCustom) {
             if (ev == null) {
-                return@withContext SingleModelTestOutcome(
-                    candidate.providerId, candidate.modelId, ModelHealthStatus.PRICING_APPROVAL_REQUIRED,
-                    null, null, "Pricing unknown. Refresh or review access."
+                return@withContext recordAndReturn(
+                    candidate, mode,
+                    SingleModelTestOutcome(
+                        candidate.providerId, candidate.modelId, ModelHealthStatus.PRICING_APPROVAL_REQUIRED,
+                        null, null, "Pricing unknown. Refresh or review access."
+                    )
                 )
             }
             if (ev.status == CostStatus.PAID || ev.status == CostStatus.UNKNOWN) {
-                return@withContext SingleModelTestOutcome(
-                    candidate.providerId, candidate.modelId, ModelHealthStatus.PRICING_APPROVAL_REQUIRED,
-                    null, null, "Skipped paid/unknown model to protect billing."
+                return@withContext recordAndReturn(
+                    candidate, mode,
+                    SingleModelTestOutcome(
+                        candidate.providerId, candidate.modelId, ModelHealthStatus.PRICING_APPROVAL_REQUIRED,
+                        null, null, "Skipped paid/unknown model to protect billing."
+                    )
                 )
             }
             if (ev.status == CostStatus.LIMITED_FREE && !ev.hardStopVerified &&
                 !candidate.userApprovedLimitedFree && !allowUnapprovedLimitedFree
             ) {
-                return@withContext SingleModelTestOutcome(
-                    candidate.providerId, candidate.modelId, ModelHealthStatus.PRICING_APPROVAL_REQUIRED,
-                    null, null, "Limited free model needs access approval first."
+                return@withContext recordAndReturn(
+                    candidate, mode,
+                    SingleModelTestOutcome(
+                        candidate.providerId, candidate.modelId, ModelHealthStatus.PRICING_APPROVAL_REQUIRED,
+                        null, null, "Limited free model needs access approval first."
+                    )
                 )
             }
         }
 
         val apiKey = if (candidate.providerType.requiresApiKey && !candidate.providerType.isFake) {
             repo.vault.readSecret(candidate.vaultRef)
-                ?: return@withContext SingleModelTestOutcome(
-                    candidate.providerId, candidate.modelId, ModelHealthStatus.INVALID_CREDENTIALS,
-                    null, null, "Saved API key missing from vault."
+                ?: return@withContext recordAndReturn(
+                    candidate, mode,
+                    SingleModelTestOutcome(
+                        candidate.providerId, candidate.modelId, ModelHealthStatus.INVALID_CREDENTIALS,
+                        null, null, "Saved API key missing from vault."
+                    )
                 )
         } else ""
 
@@ -129,6 +234,12 @@ class ModelHealthTester(private val repo: ArsuRepository) {
         var firstToken: Long? = null
         var latency: Long? = null
         var failure: NormalizedApiError? = null
+
+        val prompt = when (mode) {
+            TestingMode.QUICK -> "Reply with OK"
+            TestingMode.STANDARD -> "Reply with OK in one short line."
+            TestingMode.FULL_CAPABILITY -> "Return a valid JSON object: {\"status\":\"ok\"}"
+        }
 
         try {
             adapter.streamChat(
@@ -144,8 +255,8 @@ class ModelHealthTester(private val repo: ArsuRepository) {
                     ),
                     apiKey = apiKey,
                     modelId = candidate.modelId,
-                    messages = listOf(ChatTurnMessage(MessageRole.USER, "Reply with OK")),
-                    maxOutputTokens = 32,
+                    messages = listOf(ChatTurnMessage(MessageRole.USER, prompt)),
+                    maxOutputTokens = mode.maxOutputTokens,
                     temperature = 0.0
                 )
             ).collect { evt ->
@@ -172,10 +283,13 @@ class ModelHealthTester(private val repo: ArsuRepository) {
         val now = System.currentTimeMillis()
         val finalLatency = latency ?: (now - started)
         val err = failure
+        val replyText = buf.toString()
+        val structuredOk = mode != TestingMode.FULL_CAPABILITY || (replyText.contains("{") && replyText.contains("}"))
         val outcome = when {
-            err == null && buf.toString().isNotBlank() -> SingleModelTestOutcome(
+            err == null && replyText.isNotBlank() -> SingleModelTestOutcome(
                 candidate.providerId, candidate.modelId, ModelHealthStatus.WORKING,
-                finalLatency, firstToken
+                finalLatency, firstToken,
+                errorSummary = if (structuredOk) "" else "Text works; JSON output not confirmed."
             )
             err == null -> SingleModelTestOutcome(
                 candidate.providerId, candidate.modelId, ModelHealthStatus.FAILED,
@@ -218,7 +332,6 @@ class ModelHealthTester(private val repo: ArsuRepository) {
             )
         }
 
-        // Persist outcome unless offline (preserve previous status when device has no internet)
         if (!outcome.pauseNetworkAll) {
             repo.db.modelDao().updateHealth(
                 providerId = candidate.providerId,
@@ -231,10 +344,9 @@ class ModelHealthTester(private val repo: ArsuRepository) {
                 incSuccess = if (outcome.healthStatus == ModelHealthStatus.WORKING) 1 else 0,
                 incFailure = if (outcome.healthStatus == ModelHealthStatus.FAILED || outcome.healthStatus == ModelHealthStatus.DEPRECATED) 1 else 0,
                 supportsVision = candidate.capabilities.supportsVision,
-                supportsStructured = candidate.capabilities.supportsStructuredOutput,
+                supportsStructured = candidate.capabilities.supportsStructuredOutput || (mode == TestingMode.FULL_CAPABILITY && structuredOk && outcome.healthStatus == ModelHealthStatus.WORKING),
                 supportsTools = candidate.capabilities.supportsToolCalling
             )
-            // Promote verified WORKING models into My Models automatically (if not manually hidden).
             if (outcome.healthStatus == ModelHealthStatus.WORKING && !candidate.isHidden) {
                 repo.db.modelDao().setInMyModels(candidate.providerId, candidate.modelId, true)
             } else if (outcome.healthStatus == ModelHealthStatus.DEPRECATED ||
@@ -245,14 +357,33 @@ class ModelHealthTester(private val repo: ArsuRepository) {
                 repo.db.modelDao().setInMyModels(candidate.providerId, candidate.modelId, false)
             }
         }
-        outcome
+        recordAndReturn(candidate, mode, outcome)
     }
 
-    suspend fun runQueue(
+    private fun recordAndReturn(
+        candidate: RouteCandidate,
+        mode: TestingMode,
+        outcome: SingleModelTestOutcome
+    ): SingleModelTestOutcome {
+        val entry = ModelTestLogEntry(
+            providerId = candidate.providerId,
+            providerName = candidate.providerName,
+            modelId = candidate.modelId,
+            status = outcome.healthStatus,
+            latencyMs = outcome.latencyMs,
+            mode = mode,
+            note = outcome.errorSummary
+        )
+        _history.update { prev -> (listOf(entry) + prev).take(300) }
+        return outcome
+    }
+
+    private suspend fun runQueueInternal(
         candidates: List<RouteCandidate>,
-        allowUnapprovedLimitedFree: Boolean = false,
-        includeDeprecated: Boolean = false,
-        maxBudget: Int? = null
+        mode: TestingMode,
+        allowUnapprovedLimitedFree: Boolean,
+        includeDeprecated: Boolean,
+        maxBudget: Int?
     ) = withContext(Dispatchers.IO) {
         cancelled = false
         paused = false
@@ -274,7 +405,7 @@ class ModelHealthTester(private val repo: ArsuRepository) {
         val unique = if (maxBudget != null && maxBudget > 0) filtered.take(maxBudget) else filtered
 
         if (unique.isEmpty()) {
-            _progress.value = ModelTestProgress(isRunning = false, lastSummary = "No eligible chat models to test.")
+            _progress.value = ModelTestProgress(isRunning = false, mode = mode, lastSummary = "No eligible chat models to test.")
             return@withContext
         }
 
@@ -283,10 +414,13 @@ class ModelHealthTester(private val repo: ArsuRepository) {
         var rateLimited = 0
         var unavailable = 0
         var failed = 0
+        var latencySum = 0L
+        var latencyCount = 0
         val pausedProviders = mutableSetOf<String>()
 
         _progress.value = ModelTestProgress(
             isRunning = true,
+            mode = mode,
             totalEligible = unique.size
         )
 
@@ -303,8 +437,14 @@ class ModelHealthTester(private val repo: ArsuRepository) {
                 it.copy(currentProvider = c.providerName, currentModelId = c.modelId, testedCount = tested)
             }
 
-            val outcome = testSingleCandidate(c, allowUnapprovedLimitedFree = allowUnapprovedLimitedFree)
+            val outcome = testSingleCandidate(c, allowUnapprovedLimitedFree = allowUnapprovedLimitedFree, mode = mode)
             tested++
+            outcome.latencyMs?.let {
+                if (outcome.healthStatus == ModelHealthStatus.WORKING) {
+                    latencySum += it
+                    latencyCount++
+                }
+            }
             when (outcome.healthStatus) {
                 ModelHealthStatus.WORKING -> working++
                 ModelHealthStatus.RATE_LIMITED -> rateLimited++
@@ -322,7 +462,8 @@ class ModelHealthTester(private val repo: ArsuRepository) {
                     workingCount = working,
                     rateLimitedCount = rateLimited,
                     unavailableCount = unavailable,
-                    failedCount = failed
+                    failedCount = failed,
+                    avgLatencyMs = if (latencyCount > 0) latencySum / latencyCount else null
                 )
             }
             if (outcome.pauseNetworkAll) {
@@ -331,15 +472,15 @@ class ModelHealthTester(private val repo: ArsuRepository) {
                 }
                 return@withContext
             }
-            // Gentle pacing (1 concurrent request per provider)
-            delay(250)
+            delay(200)
         }
 
+        val avgStr = if (latencyCount > 0) " · Avg ${latencySum / latencyCount}ms" else ""
         _progress.update {
             it.copy(
                 isRunning = false,
                 isPaused = false,
-                lastSummary = "Tested $tested/${unique.size} · Working: $working · Rate-limited: $rateLimited · Unavailable: $unavailable · Failed: $failed"
+                lastSummary = "Done $tested/${unique.size} · Working: $working · Rate-limited: $rateLimited · Unavail: $unavailable · Failed: $failed$avgStr"
             )
         }
     }

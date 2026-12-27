@@ -82,12 +82,14 @@ import app.arsumind.android.feature.models.ModelsScreen
 import app.arsumind.android.feature.settings.SettingsScreen
 import app.arsumind.android.feature.usage.UsageScreen
 import app.arsumind.android.feature.files.FilesScreen
+import app.arsumind.android.feature.testing.ModelTestingScreen
 import app.arsumind.android.feature.tools.ToolsScreen
 import app.arsumind.android.feature.welcome.LanguageSelectorScreen
 import app.arsumind.android.feature.welcome.ProviderSetupWizardScreen
 import app.arsumind.android.feature.welcome.WelcomeScreen
 import androidx.compose.material.icons.rounded.Build
 import androidx.compose.material.icons.rounded.Folder
+import androidx.compose.material.icons.rounded.Science
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
@@ -104,6 +106,7 @@ private enum class AppRoute {
     TOOLS,
     FILES,
     MODELS,
+    MODEL_TESTING,
     API_KEYS,
     USAGE,
     SETTINGS
@@ -414,6 +417,12 @@ private fun MainAppShell(
                     onBack = { route = AppRoute.CHAT }
                 )
 
+                AppRoute.MODEL_TESTING -> ModelTestingScreen(
+                    container = container,
+                    language = lang,
+                    onBack = { route = AppRoute.CHAT }
+                )
+
                 AppRoute.API_KEYS -> ApiKeysScreen(
                     container = container,
                     viewModel = apiKeysViewModel,
@@ -548,6 +557,7 @@ private fun AppDrawerContent(
         DrawerItemRow(Icons.Rounded.Build, "ARSU Tools", { onNavigate(AppRoute.TOOLS) }, accent = colors.cyanFocus)
         DrawerItemRow(Icons.Rounded.Folder, "ARSU Files", { onNavigate(AppRoute.FILES) })
         DrawerItemRow(Icons.Rounded.Memory, s.navModels, { onNavigate(AppRoute.MODELS) })
+        DrawerItemRow(Icons.Rounded.Science, "Model Testing", { onNavigate(AppRoute.MODEL_TESTING) }, accent = colors.cyanFocus)
         DrawerItemRow(Icons.Rounded.Key, s.navApiKeys, { onNavigate(AppRoute.API_KEYS) })
         DrawerItemRow(Icons.Rounded.BarChart, s.navUsage, { onNavigate(AppRoute.USAGE) })
         DrawerItemRow(Icons.Rounded.Settings, s.navSettings, { onNavigate(AppRoute.SETTINGS) })

@@ -43,6 +43,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -263,15 +264,25 @@ fun SettingsScreen(
             // Storage & Diagnostics
             SettingsCard(title = s.settingStorage) {
                 val encBytes = remember { container.attachmentStore.totalEncryptedBytes() }
+                var tempCacheBytes by remember { mutableStateOf(0L) }
+                LaunchedEffect(Unit) {
+                    tempCacheBytes = app.arsumind.android.core.storage.CacheManager.cacheSizeBytes(context)
+                }
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text("${s.localStorageLine} (${encBytes / 1024} KB attachments)", style = ArsuType.metadata, color = colors.secondaryText)
+                    Text(
+                        "${s.localStorageLine} (${encBytes / 1024} KB attachments · ${app.arsumind.android.core.storage.CacheManager.formatBytes(tempCacheBytes)} cache)",
+                        style = ArsuType.metadata,
+                        color = colors.secondaryText
+                    )
                     ArsuSecondaryButton(
                         text = s.clearTempCache,
                         icon = Icons.Rounded.CleaningServices,
                         onClick = {
                             scope.launch {
-                                val removed = container.repository?.cleanupOrphanFiles() ?: 0
-                                snackbar.showSnackbar("${s.clearOrphanDone} ($removed)")
+                                val removedOrphans = container.repository?.cleanupOrphanFiles() ?: 0
+                                val freed = app.arsumind.android.core.storage.CacheManager.clearTempCache(context)
+                                tempCacheBytes = app.arsumind.android.core.storage.CacheManager.cacheSizeBytes(context)
+                                snackbar.showSnackbar("${s.clearOrphanDone} ($removedOrphans · freed ${app.arsumind.android.core.storage.CacheManager.formatBytes(freed)})")
                             }
                         },
                         modifier = Modifier.fillMaxWidth()
