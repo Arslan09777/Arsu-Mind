@@ -75,6 +75,30 @@ data class SingleModelTestOutcome(
  * - Respects HTTP 401/402/403/404/429/5xx/offline without deleting model records.
  */
 class ModelHealthTester(private val repo: ArsuRepository) {
+    companion object {
+        internal fun testBatches(candidates: List<RouteCandidate>, includeDeprecated: Boolean, maxBudget: Int?): List<List<RouteCandidate>> {
+            val filtered = candidates
+                .filter {
+                    it.providerEnabled && it.credentialEnabled && !it.isHidden &&
+                        it.capabilities.isChatCompatible && !it.isRetired &&
+                        (includeDeprecated || it.healthStatus != ModelHealthStatus.DEPRECATED)
+                }
+                .distinctBy { Triple(it.providerId, it.modelId, it.credentialId) }
+                .sortedBy {
+                    when (it.healthStatus) {
+                        ModelHealthStatus.NOT_TESTED -> 0
+                        ModelHealthStatus.TEMP_UNAVAILABLE -> 1
+                        ModelHealthStatus.RATE_LIMITED -> 2
+                        else -> 3
+                    }
+                }
+            val groups = filtered.groupBy { it.providerId to it.modelId }
+            val order = groups.values.map { it.first() }.groupBy { it.providerId }.values
+                .flatMap { list -> list.mapIndexed { i, route -> i to route } }.sortedBy { it.first }.map { it.second }
+            val unique = if (maxBudget != null && maxBudget > 0) order.take(maxBudget) else order
+            return unique.map { groups.getValue(it.providerId to it.modelId) }
+        }
+    }
 
     private val runnerScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val runningFlag = AtomicBoolean(false)
@@ -403,25 +427,9 @@ class ModelHealthTester(private val repo: ArsuRepository) {
     ) = withContext(Dispatchers.IO) {
         cancelled = false
         paused = false
-        val filtered = candidates
-            .filter {
-                it.providerEnabled && it.credentialEnabled && !it.isHidden &&
-                    it.capabilities.isChatCompatible && !it.isRetired &&
-                    (includeDeprecated || it.healthStatus != ModelHealthStatus.DEPRECATED)
-            }
-            .distinctBy { Triple(it.providerId, it.modelId, it.credentialId) }
-            .sortedBy {
-                when (it.healthStatus) {
-                    ModelHealthStatus.NOT_TESTED -> 0
-                    ModelHealthStatus.TEMP_UNAVAILABLE -> 1
-                    ModelHealthStatus.RATE_LIMITED -> 2
-                    else -> 3
-                }
-            }
-        val groups = filtered.groupBy { it.providerId to it.modelId }
-        val order = groups.values.map { it.first() }.groupBy { it.providerId }.values
-            .flatMap { list -> list.mapIndexed { i, route -> i to route } }.sortedBy { it.first }.map { it.second }
-        val unique = if (maxBudget != null && maxBudget > 0) order.take(maxBudget) else order
+        val batches = testBatches(candidates, includeDeprecated, maxBudget)
+        val unique = batches.map { it.first() }
+        val groups = batches.associateBy { it.first().providerId to it.first().modelId }
 
         if (unique.isEmpty()) {
             _progress.value = ModelTestProgress(isRunning = false, mode = mode, lastSummary = "No eligible chat models to test.")

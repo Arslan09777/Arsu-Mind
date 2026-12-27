@@ -420,6 +420,7 @@ private fun MainAppShell(
 
                 AppRoute.MODEL_TESTING -> ModelTestingScreen(
                     container = container,
+                    onManage = { route = AppRoute.MODELS },
                     language = lang,
                     onBack = { route = AppRoute.CHAT }
                 )

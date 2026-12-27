@@ -21,6 +21,17 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class WorkingModelsOnlyAcceptanceTest {
+    @Test fun multipleKeysKeepAlternatesAndShareTheFirstBatchAcrossProviders() {
+        val first = buildCandidate(1, ProviderType.GROQ, health = ModelHealthStatus.NOT_TESTED)
+        val second = first.copy(credentialId = "backup")
+        val more = buildCandidate(2, ProviderType.GROQ, health = ModelHealthStatus.NOT_TESTED)
+        val third = buildCandidate(3, ProviderType.GEMINI, health = ModelHealthStatus.NOT_TESTED)
+        val all = listOf(first, first, second, more, third, more.copy(isHidden = true))
+        val result = app.arsumind.android.domain.ModelHealthTester.testBatches(all, false, 2)
+        assertEquals(listOf(listOf(first, second), listOf(third)), result)
+        assertEquals(3, app.arsumind.android.domain.ModelHealthTester.testBatches(all, false, null).size)
+    }
+
 
     private val now = 1_750_000_000_000L
 

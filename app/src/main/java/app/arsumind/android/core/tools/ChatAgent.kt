@@ -70,7 +70,7 @@ object ChatAgent {
             .find(text)?.groupValues?.get(1)
         val copies = if (demo) amount?.toIntOrNull() ?: if (match?.endsWith("s") == true) 2 else 1 else 1
         // A named subject or supplied data must go through the model, never an unrelated template.
-        val remaining = text.replace(Regex("""(?i)\b(?:\d+\s+(?=(?:sample\s+|dummy\s+)?(?:bills?|invoices?|receipts?|quotations?)\b)|one|ek|a|an|the|with|of|some|me|for|and|or|aur|ka|ki|ke|ko|mein|me|file|files|please|do|de|deta|data|temp|only|sirf|mujhe|agent)\b"""), " ")
+        val remaining = text.replace(Regex("""(?i)\b(?:\d+\s+(?=(?:sample\s+|dummy\s+)?(?:bills?|invoices?|receipts?|quotations?)\b)|one|ek|a|an|the|with|of|in|some|me|for|and|or|aur|ka|ki|ke|ko|mein|me|file|files|please|do|de|deta|data|temp|only|sirf|mujhe|agent)\b"""), " ")
         val generic = demo && listOf(format, bill, sample, create).fold(remaining) { rest, regex ->
             rest.replace(regex, " ")
         }.none { it.isLetterOrDigit() }
@@ -94,6 +94,7 @@ object ChatAgent {
             Regex("""(?i)\b(calculate|gst|discount|profit margin|average|stats)\b""").containsMatchIn(input) &&
             input.any(Char::isDigit)
         val direct = plan(input, users, image)
+        if (direct != null && direct.generic && (direct.kind != "document" || formats(input).isNotEmpty())) return direct
         if (explicit && direct == null && !advice.containsMatchIn(input) && !last.orEmpty().startsWith("Details ")) {
             return Plan(emptyList(), "assistant", false, false)
         }
@@ -106,7 +107,10 @@ object ChatAgent {
             if (allowed != null && allowed in listOf("invoice","quotation","table","document") &&
                 destinations.isNotEmpty() && formats(input).isEmpty() && !input.contains('?') &&
                 !Regex("""(?i)\b(cancel|forget|instead|new chat|stop|leave|chhodo)\b""").containsMatchIn(input)
-            ) return Plan(destinations, allowed, !image && sample.containsMatchIn(input), false)
+            ) {
+                val genericAnswer = !image && Regex("""(?i)^(?:ok |haan )?(?:sample|dummy|test|demo)(?: data)?(?: bana do| banao)?[.! ]*$""").matches(input.trim())
+                return Plan(destinations, allowed, !image && sample.containsMatchIn(input), false, generic = genericAnswer)
+            }
         }
         if (direct != null && direct.kind != "document") return direct
         if (!image && sample.containsMatchIn(input) && create.containsMatchIn(input) &&

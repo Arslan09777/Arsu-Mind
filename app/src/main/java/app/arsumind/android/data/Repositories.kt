@@ -92,6 +92,10 @@ class ArsuRepository(
     val modelHealthTester = app.arsumind.android.domain.ModelHealthTester(this)
 
     // Keep key preferences in memory only. Never write a credential or secret into model metadata.
+    private val catalogs = MutableStateFlow<Map<String, Set<String>>>(emptyMap())
+    private fun rememberCatalog(vaultRef: String, result: AuthTestResult) {
+        if (result.models.isNotEmpty()) catalogs.update { it + (vaultRef to result.models.map { m -> m.modelId }.toSet()) }
+    }
     private val testedKeys = MutableStateFlow<Map<Pair<String,String>,String>>(emptyMap())
     fun preferTestedKey(c: RouteCandidate) {
         testedKeys.update { it + ((c.providerId to c.modelId) to c.credentialId) }
@@ -106,8 +110,8 @@ class ArsuRepository(
         costEvidence,
         rateLimits
     ) { provs, creds, mods, evs, rls ->
-        buildRouteCandidates(provs, creds, mods, evs, rls, emptyList())
-    }.combine(testedKeys) { routes, keys -> preferVerified(routes, keys) }.flowOn(Dispatchers.Default).conflate()
+        { available: Map<String,Set<String>> -> buildRouteCandidates(provs, creds, mods, evs, rls, emptyList(), available) }
+    }.combine(catalogs) { build, available -> build(available) }.combine(testedKeys) { routes, keys -> preferVerified(routes, keys) }.flowOn(Dispatchers.Default).conflate()
 
     suspend fun getRouteCandidatesSnapshot(): List<RouteCandidate> = withContext(Dispatchers.IO) {
         val provs = db.providerDao().getAll()
@@ -116,7 +120,7 @@ class ArsuRepository(
         val evs = db.costEvidenceDao().getAll()
         val rls = db.rateLimitDao().getAll()
         val recent = db.attemptDao().getSince(System.currentTimeMillis() - 7L * 24L * 3600_000L)
-        preferVerified(buildRouteCandidates(provs, creds, mods, evs, rls, recent), testedKeys.value)
+        preferVerified(buildRouteCandidates(provs, creds, mods, evs, rls, recent, catalogs.value), testedKeys.value)
     }
 
     private fun buildRouteCandidates(
@@ -125,7 +129,8 @@ class ArsuRepository(
         mods: List<ModelEntity>,
         evs: List<CostEvidenceEntity>,
         rls: List<RateLimitEntity>,
-        attempts: List<AttemptEntity>
+        attempts: List<AttemptEntity>,
+        available: Map<String,Set<String>>
     ): List<RouteCandidate> {
         val provMap = provs.associateBy { it.id }
         val evMap = evs.associateBy { it.id }
@@ -139,7 +144,9 @@ class ArsuRepository(
             val type = ProviderType.fromId(prov.adapterType)
             val customHeaders = parseHeaders(prov.customHeadersJson)
             val provModels = grouped[prov.id].orEmpty()
-            provModels.forEach { model ->
+            val catalog = available[cred.vaultRef]
+            provModels.forEach modelLoop@ { model ->
+                if (catalog != null && !type.isCustom && !model.isManual && model.modelId !in catalog) return@modelLoop
                 val evEntity = model.costEvidenceId?.let { evMap[it] }
                 val evidence = evEntity?.let {
                     CostEvidence(
@@ -399,6 +406,7 @@ class ArsuRepository(
                 }
             }
 
+            if (testedResult != null) rememberCatalog(vaultRef, testedResult)
             // Defensive readback verification: never report Saved unless the row is actually present in SQLCipher.
             val persisted = db.credentialDao().getById(credId)
             if (persisted == null || persisted.vaultRef != vaultRef) {
@@ -503,6 +511,7 @@ class ArsuRepository(
             db.withTransaction {
                 persistDiscoveredModels(prov, res.models, now)
             }
+            rememberCatalog(cred.vaultRef, res)
             logDiagnostic("models", "Synced ${res.models.size} models for ${prov.name} (${res.status.name}).")
         } else if (res.error != null) {
             logDiagnostic("auth", "${prov.name} check failed: ${res.error.kind} (${res.error.httpCode ?: "-"})")

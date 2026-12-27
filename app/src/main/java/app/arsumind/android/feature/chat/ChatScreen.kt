@@ -417,6 +417,7 @@ fun ChatScreen(
                 if (state.messages.isEmpty()) {
                     EmptyChatView(
                         isOfflineDemo = state.isOfflineDemo,
+                        showAgentSamples = state.agentEnabled && !state.isTemporary,
                         hasKeys = candidates.isNotEmpty(),
                         onPickSuggestion = { viewModel.updateDraft(it) },
                         onOpenApiKeys = onOpenApiKeys
@@ -431,6 +432,7 @@ fun ChatScreen(
                         items(state.messages, key = { it.id }) { msg ->
                             MessageItemView(
                                 message = msg,
+                                hasFiles = !linked[msg.id].isNullOrEmpty(),
                                 attachments = state.attachmentsByMessage[msg.id].orEmpty(),
                                 onCopy = {
                                     clipboard.setText(AnnotatedString(msg.content))
@@ -827,6 +829,7 @@ fun ChatScreen(
 @Composable
 private fun EmptyChatView(
     isOfflineDemo: Boolean,
+    showAgentSamples: Boolean,
     hasKeys: Boolean,
     onPickSuggestion: (String) -> Unit,
     onOpenApiKeys: () -> Unit
@@ -872,7 +875,7 @@ private fun EmptyChatView(
         Spacer(Modifier.height(24.dp))
 
         val hinglish = s.language == AppLanguage.HINGLISH
-        val actions = if (isOfflineDemo) listOf(s.suggestion1, s.suggestion2, s.suggestion3)
+        val actions = if (isOfflineDemo || !showAgentSamples) listOf(s.suggestion1, s.suggestion2, s.suggestion3)
             else listOf(if (hinglish) "Ek PDF banao with sample bills" else "Create a PDF with sample bills",
                 if (hinglish) "Dummy data ki Excel banao" else "Create Excel with dummy data",
                 if (hinglish) "Sample Word file banao" else "Create a sample Word file", s.suggestion1)
@@ -925,6 +928,7 @@ private fun PendingAttachmentChip(att: ChatAttachmentInput, onRemove: () -> Unit
 @Composable
 private fun MessageItemView(
     message: MessageEntity,
+    hasFiles: Boolean,
     attachments: List<AttachmentEntity>,
     onCopy: () -> Unit,
     onRetry: () -> Unit,
@@ -1010,7 +1014,19 @@ private fun MessageItemView(
                 )
             }
 
-            if (message.content.isNotBlank()) {
+            var preview by remember(message.id) { mutableStateOf(false) }
+            val fold = hasFiles && message.content.startsWith("# ") && message.state == TurnState.COMPLETE.name &&
+                !message.content.contains("Save nahi hua") && !message.content.contains("Could not save")
+            if (fold) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Text(message.content.substringBefore('\n').removePrefix("# "), modifier = Modifier.weight(1f),
+                        style = ArsuType.button, color = colors.primaryText, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    TextButton(onClick = { preview = !preview }) {
+                        Text(if (preview) s.close else "Preview", color = colors.cyanFocus)
+                    }
+                }
+            }
+            if ((!fold || preview) && message.content.isNotBlank()) {
                 if (message.state == TurnState.STREAMING.name) {
                     Text(message.content, style = ArsuType.messageBody, color = colors.primaryText)
                 } else MarkdownText(
@@ -1057,7 +1073,7 @@ private fun MessageItemView(
                 )
             }
 
-            val ready = message.content.isNotBlank() && message.state == TurnState.COMPLETE.name &&
+            val ready = (!fold || preview) && message.content.isNotBlank() && message.state == TurnState.COMPLETE.name &&
                 !app.arsumind.android.core.tools.ChatAgent.isIncomplete(message.content)
             val hasTable = remember(ready, message.content) {
                 ready && '|' in message.content && DocumentExporter.hasMarkdownTable(message.content)

@@ -77,6 +77,7 @@ import java.util.Date
 fun ModelTestingScreen(
     container: AppContainer,
     language: AppLanguage,
+    onManage: () -> Unit,
     onBack: () -> Unit
 ) {
     val repo = container.repository
@@ -233,6 +234,14 @@ fun ModelTestingScreen(
                 Text(if (isHl) "Tests quota use karte hain. Custom API ki pricing khud check karein."
                     else "Tests consume quota. Check your custom endpoint pricing.",
                     style = ArsuType.metadata, color = colors.secondaryText)
+                val reviews = candidates.asSequence().filter { it.providerEnabled && it.credentialEnabled &&
+                    !it.isHidden && !it.isRetired && it.capabilities.isChatCompatible && !it.providerType.isCustom &&
+                    it.costEvidence?.status == CostStatus.LIMITED_FREE && it.costEvidence?.hardStopVerified != true &&
+                    !it.userApprovedLimitedFree }.distinctBy { it.providerId to it.modelId }.count()
+                if (reviews > 0 && strict) TextButton(onClick = onManage) {
+                    Text(if (isHl) "$reviews limited free · Access check karo" else "$reviews limited free · Review access",
+                        color = colors.limitedWarning)
+                }
                 if (syncReport.isNotEmpty()) Text(syncReport, style = ArsuType.metadata, color = colors.cyanFocus)
             }
             // Mode Selector & Estimate

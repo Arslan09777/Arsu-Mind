@@ -50,7 +50,6 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Tab
-import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -99,9 +98,9 @@ fun ModelsScreen(
 
     val evMap = remember(evidence) { evidence.associateBy { it.id } }
     val provMap = remember(providers) { providers.associateBy { it.id } }
-    val candByKey = remember(candidates) { candidates.associateBy { "${it.providerId}:${it.modelId}" } }
+    val candByKey = remember(candidates) { candidates.asReversed().associateBy { "${it.providerId}:${it.modelId}" } }
 
-    var tabIndex by rememberSaveable { mutableIntStateOf(0) } // 0=My, 1=All, 2=Fav, 3=Hidden, 4=Unavailable
+    var tabIndex by rememberSaveable { mutableIntStateOf(1) } // 0=My, 1=All, 2=Fav, 3=Hidden, 4=Unavailable
     var refreshing by remember { mutableStateOf(false) }
     var filter by rememberSaveable { mutableStateOf("all") }
     var searchQuery by rememberSaveable { mutableStateOf("") }
@@ -187,7 +186,7 @@ fun ModelsScreen(
         ) {
             // 5 Management Tabs
             val tabs = listOf("My Models", "All", "Favs", "Hidden", "Unavailable")
-            TabRow(selectedTabIndex = tabIndex, containerColor = colors.canvas, contentColor = colors.primaryText) {
+            androidx.compose.material3.ScrollableTabRow(edgePadding = 0.dp, selectedTabIndex = tabIndex, containerColor = colors.canvas, contentColor = colors.primaryText) {
                 tabs.forEachIndexed { idx, label ->
                     Tab(selected = tabIndex == idx, onClick = { tabIndex = idx }, text = { Text(label, style = ArsuType.metadata, maxLines = 1) })
                 }
@@ -304,6 +303,7 @@ fun ModelsScreen(
                     val isChat = m.supportsText && m.capabilitiesCsv.split(',')
                         .mapNotNull { runCatching { ModelCapabilityCategory.valueOf(it.trim()) }.getOrNull() }
                         .let { it.isEmpty() || it.any { cat -> cat.isChatCompatible } }
+                    if (st == CostStatus.PAID) return@filter false
                     val tabOk = when (tabIndex) {
                         0 -> health == ModelHealthStatus.WORKING && isChat && !m.isHidden && !m.isRetired
                         1 -> !m.isHidden
@@ -396,7 +396,7 @@ fun ModelsScreen(
                                         val cand = candByKey["${m.providerId}:${m.modelId}"]
                                         if (cand != null) {
                                             scope.launch {
-                                                val out = repo?.modelHealthTester?.testSingleCandidate(cand, allowUnapprovedLimitedFree = true)
+                                                val out = repo?.modelHealthTester?.testSingleCandidate(cand, allowUnapprovedLimitedFree = !container.strictFreeEnabled.value && policy.enableLimitedFreeModels)
                                                 snackbar.showSnackbar("${m.modelId}: ${out?.healthStatus?.name ?: "done"} ${out?.errorSummary.orEmpty()}")
                                             }
                                         }
