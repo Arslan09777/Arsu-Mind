@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 380 108" width="760" height="216">
+  <rect width="380" height="108" fill="#0B0D18"/>
+  <g transform="translate(8, 0)">
+    <path d="M 33 73 L 54 29 L 75 73" fill="none" stroke="#A99BFF" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M 41 57 H 67" fill="none" stroke="#A99BFF" stroke-width="6" stroke-linecap="round"/>
+    <circle cx="54" cy="57" r="7" fill="#0B0D18"/>
+    <circle cx="54" cy="57" r="4.5" fill="#52E3EA"/>
+  </g>
+  <text x="118" y="68" font-family="Roboto, system-ui, -apple-system, sans-serif" font-size="40" letter-spacing="1.5">
+    <tspan fill="#F5F5FF" font-weight="600">ARSU</tspan>
+    <tspan fill="#BCC1D8" font-weight="500" dx="8">Mind</tspan>
+  </text>
+</svg>

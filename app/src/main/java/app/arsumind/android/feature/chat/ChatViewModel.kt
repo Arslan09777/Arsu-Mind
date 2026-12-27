@@ -1,0 +1,1005 @@
+package app.arsumind.android.feature.chat
+
+import android.net.Uri
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import app.arsumind.android.app.AppContainer
+import app.arsumind.android.core.design.AppLanguage
+import app.arsumind.android.data.AttachmentEntity
+import app.arsumind.android.data.AttemptEntity
+import app.arsumind.android.data.ChatEntity
+import app.arsumind.android.data.MessageEntity
+import app.arsumind.android.data.RateLimitEntity
+import app.arsumind.android.domain.ApiErrorKind
+import app.arsumind.android.domain.ChatAttachmentInput
+import app.arsumind.android.domain.ChatMode
+import app.arsumind.android.domain.ChatTurnMessage
+import app.arsumind.android.domain.ConsentScope
+import app.arsumind.android.domain.Constants
+import app.arsumind.android.domain.ContextBudgeter
+import app.arsumind.android.domain.CostPolicyGate
+import app.arsumind.android.domain.CostStatus
+import app.arsumind.android.domain.DenyReason
+import app.arsumind.android.domain.GateDecision
+import app.arsumind.android.domain.GateRequestContext
+import app.arsumind.android.domain.MessageRole
+import app.arsumind.android.domain.ModelCapabilities
+import app.arsumind.android.domain.ProviderType
+import app.arsumind.android.domain.RetryPolicy
+import app.arsumind.android.domain.RouteCandidate
+import app.arsumind.android.domain.SmartAutoRouter
+import app.arsumind.android.domain.StreamEvent
+import app.arsumind.android.domain.TurnState
+import app.arsumind.android.domain.UsageSource
+import app.arsumind.android.providers.AdapterConfig
+import app.arsumind.android.providers.StreamChatRequest
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import java.util.UUID
+
+data class PendingConsentPrompt(
+    val candidate: RouteCandidate,
+    val isPaidConfirmation: Boolean,
+    val isImageConsent: Boolean,
+    val userText: String,
+    val attachments: List<ChatAttachmentInput>,
+    val parentId: String?
+)
+
+data class ChatUiState(
+    val chatId: String? = null,
+    val chatTitle: String = "",
+    val mode: ChatMode = ChatMode.AUTO,
+    val pinnedCandidate: RouteCandidate? = null,
+    val messages: List<MessageEntity> = emptyList(),
+    val attachmentsByMessage: Map<String, List<AttachmentEntity>> = emptyMap(),
+    val draft: String = "",
+    val pendingAttachments: List<ChatAttachmentInput> = emptyList(),
+    val turnState: TurnState? = null,
+    val activeProviderLabel: String = "",
+    val activeModelLabel: String = "",
+    val statusNotice: String? = null,
+    val isStreaming: Boolean = false,
+    val isTemporary: Boolean = false,
+    val isOfflineDemo: Boolean = false,
+    val pendingConsent: PendingConsentPrompt? = null,
+    val pendingExternalUrl: String? = null,
+    val showDiscardTempDialog: Boolean = false,
+    val showModelPicker: Boolean = false,
+    val showPricingSheet: Boolean = false,
+    val toastMessage: String? = null,
+    val lastOmittedContextCount: Int = 0
+)
+
+class ChatViewModel(private val container: AppContainer) : ViewModel() {
+    private val repo = container.repository
+
+    private val _uiState = MutableStateFlow(ChatUiState())
+    val uiState: StateFlow<ChatUiState> = _uiState.asStateFlow()
+
+    val strictFreeEnabled: StateFlow<Boolean> = container.strictFreeEnabled
+
+    val candidates: StateFlow<List<RouteCandidate>> = repo
+        ?.observeAllRouteCandidates()
+        ?.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+        ?: MutableStateFlow(emptyList())
+
+    val activeChats: StateFlow<List<ChatEntity>> = repo
+        ?.activeChats
+        ?.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+        ?: MutableStateFlow(emptyList())
+
+    private var chatObserveJob: Job? = null
+    private var attachObserveJob: Job? = null
+    private var activeStreamJob: Job? = null
+    private var currentAttemptId: String? = null
+    private var currentTurnId: String? = null
+    private var stoppedByUser = false
+
+    // Temporary chat messages stay strictly in RAM — never persisted to SQLCipher or Trash!
+    private val tempMessages = mutableListOf<MessageEntity>()
+    private val tempAttachments = mutableMapOf<String, List<AttachmentEntity>>()
+
+    init {
+        viewModelScope.launch {
+            val prefs = container.preferencesStore.preferencesFlow.first()
+            if (prefs.offlineDemoMode) {
+                startOfflineDemoChat()
+            }
+        }
+    }
+
+    fun updateDraft(text: String) {
+        _uiState.update { it.copy(draft = text, statusNotice = null) }
+    }
+
+    fun clearToast() {
+        _uiState.update { it.copy(toastMessage = null) }
+    }
+
+    fun showModelPicker(show: Boolean) {
+        _uiState.update { it.copy(showModelPicker = show) }
+    }
+
+    fun showPricingSheet(show: Boolean) {
+        _uiState.update { it.copy(showPricingSheet = show) }
+    }
+
+    fun requestOpenLink(url: String) {
+        _uiState.update { it.copy(pendingExternalUrl = url) }
+    }
+
+    fun dismissExternalLink() {
+        _uiState.update { it.copy(pendingExternalUrl = null) }
+    }
+
+    fun dismissConsentPrompt() {
+        _uiState.update { it.copy(pendingConsent = null, turnState = null) }
+    }
+
+    fun dismissDiscardTempDialog() {
+        _uiState.update { it.copy(showDiscardTempDialog = false) }
+    }
+
+    fun selectAutoMode() {
+        _uiState.update {
+            it.copy(
+                mode = if (it.isTemporary) ChatMode.TEMPORARY else ChatMode.AUTO,
+                pinnedCandidate = null,
+                showModelPicker = false
+            )
+        }
+        persistChatRoute(null)
+    }
+
+    fun selectManualModel(candidate: RouteCandidate) {
+        _uiState.update {
+            it.copy(
+                mode = if (it.isTemporary) ChatMode.TEMPORARY else ChatMode.MANUAL,
+                pinnedCandidate = candidate,
+                activeProviderLabel = candidate.providerName,
+                activeModelLabel = candidate.modelDisplayName,
+                showModelPicker = false,
+                statusNotice = null
+            )
+        }
+        persistChatRoute(candidate)
+    }
+
+    private fun persistChatRoute(candidate: RouteCandidate?) {
+        val state = _uiState.value
+        val chatId = state.chatId ?: return
+        if (state.isTemporary || state.isOfflineDemo) return
+        val db = repo?.db ?: return
+        viewModelScope.launch {
+            val existing = db.chatDao().getChat(chatId) ?: return@launch
+            db.chatDao().upsert(
+                existing.copy(
+                    mode = if (candidate == null) ChatMode.AUTO.name else ChatMode.MANUAL.name,
+                    pinnedProviderId = candidate?.providerId,
+                    pinnedCredentialId = candidate?.credentialId,
+                    pinnedModelId = candidate?.modelId
+                )
+            )
+        }
+    }
+
+    fun startNewChat() {
+        val state = _uiState.value
+        if (state.isTemporary && state.messages.isNotEmpty()) {
+            _uiState.update { it.copy(showDiscardTempDialog = true) }
+            return
+        }
+        clearTempState()
+        chatObserveJob?.cancel()
+        attachObserveJob?.cancel()
+        _uiState.update {
+            ChatUiState(
+                mode = ChatMode.AUTO,
+                isTemporary = false,
+                isOfflineDemo = false
+            )
+        }
+    }
+
+    fun startTemporaryChat() {
+        stopGeneration()
+        clearTempState()
+        chatObserveJob?.cancel()
+        attachObserveJob?.cancel()
+        _uiState.update {
+            ChatUiState(
+                chatId = "temp_${UUID.randomUUID()}",
+                chatTitle = "Temporary chat",
+                mode = ChatMode.TEMPORARY,
+                isTemporary = true,
+                isOfflineDemo = false
+            )
+        }
+    }
+
+    fun confirmDiscardTemporaryChat() {
+        clearTempState()
+        _uiState.update {
+            ChatUiState(mode = ChatMode.AUTO, isTemporary = false, isOfflineDemo = false)
+        }
+    }
+
+    private fun clearTempState() {
+        tempMessages.clear()
+        tempAttachments.clear()
+        container.attachmentStore.clearTempAttachments()
+    }
+
+    fun startOfflineDemoChat() {
+        chatObserveJob?.cancel()
+        attachObserveJob?.cancel()
+        val demoCandidate = RouteCandidate(
+            providerId = ProviderType.FAKE.id,
+            providerType = ProviderType.FAKE,
+            providerName = "Local Demo",
+            baseUrl = "local://demo",
+            credentialId = "demo_cred",
+            credentialAlias = "Local",
+            vaultRef = "",
+            quotaGroup = "local",
+            modelId = "local-demo-preview",
+            modelDisplayName = "Offline Demo (Not AI)",
+            capabilities = ModelCapabilities(supportsText = true, supportsVision = false),
+            contextLimit = 32_768,
+            costEvidence = null,
+            consent = ConsentScope(allowInAuto = true, allowText = true, allowContext = true),
+            providerEnabled = true,
+            credentialEnabled = true
+        )
+        _uiState.update {
+            ChatUiState(
+                chatId = "offline_demo",
+                chatTitle = "Offline demo",
+                mode = ChatMode.OFFLINE_DEMO,
+                pinnedCandidate = demoCandidate,
+                activeProviderLabel = "Local Demo",
+                activeModelLabel = "Offline Demo (Not AI)",
+                isOfflineDemo = true
+            )
+        }
+    }
+
+    fun openChat(chatId: String) {
+        val database = repo?.db ?: return
+        stopGeneration()
+        chatObserveJob?.cancel()
+        attachObserveJob?.cancel()
+        clearTempState()
+
+        viewModelScope.launch {
+            val chat = database.chatDao().getChat(chatId) ?: return@launch
+            val cands = repo.getRouteCandidatesSnapshot()
+            val pinned = if (chat.mode == ChatMode.MANUAL.name && chat.pinnedModelId != null) {
+                cands.firstOrNull {
+                    it.providerId == chat.pinnedProviderId && it.modelId == chat.pinnedModelId
+                }
+            } else null
+
+            _uiState.update {
+                ChatUiState(
+                    chatId = chat.id,
+                    chatTitle = chat.title,
+                    mode = runCatching { ChatMode.valueOf(chat.mode) }.getOrDefault(ChatMode.AUTO),
+                    pinnedCandidate = pinned,
+                    activeProviderLabel = pinned?.providerName.orEmpty(),
+                    activeModelLabel = pinned?.modelDisplayName.orEmpty(),
+                    isTemporary = false,
+                    isOfflineDemo = false
+                )
+            }
+        }
+
+        chatObserveJob = viewModelScope.launch {
+            database.messageDao().observeActiveMessages(chatId).collect { msgs ->
+                _uiState.update { it.copy(messages = msgs) }
+            }
+        }
+        attachObserveJob = viewModelScope.launch {
+            database.attachmentDao().observeForChat(chatId).collect { atts ->
+                _uiState.update { it.copy(attachmentsByMessage = atts.groupBy { a -> a.messageId }) }
+            }
+        }
+    }
+
+    fun attachImage(uri: Uri) {
+        val isTemp = _uiState.value.isTemporary || _uiState.value.isOfflineDemo
+        viewModelScope.launch {
+            val res = container.attachmentStore.importAndEncryptImage(uri, temporary = isTemp)
+            res.onSuccess { att ->
+                _uiState.update { it.copy(pendingAttachments = it.pendingAttachments + att) }
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(
+                        toastMessage = if (err.message == "IMAGE_TOO_LARGE") "Image is too large" else "Could not attach image"
+                    )
+                }
+            }
+        }
+    }
+
+    fun removePendingAttachment(id: String) {
+        val target = _uiState.value.pendingAttachments.firstOrNull { it.id == id } ?: return
+        container.attachmentStore.deleteRef(target.privateRef)
+        _uiState.update { it.copy(pendingAttachments = it.pendingAttachments.filterNot { a -> a.id == id }) }
+    }
+
+    fun sendCurrentDraft(language: AppLanguage, paidConfirmedOnce: Boolean = false) {
+        val state = _uiState.value
+        val text = state.draft.trim()
+        val atts = state.pendingAttachments
+        if (text.isEmpty() && atts.isEmpty()) return
+        if (state.isStreaming) return
+
+        sendMessageInternal(
+            text = text,
+            attachments = atts,
+            parentId = state.messages.lastOrNull()?.id,
+            language = language,
+            paidConfirmedOnce = paidConfirmedOnce,
+            clearComposer = true
+        )
+    }
+
+    fun approvePendingConsentAndSend(language: AppLanguage) {
+        val prompt = _uiState.value.pendingConsent ?: return
+        _uiState.update { it.copy(pendingConsent = null) }
+        viewModelScope.launch {
+            if (prompt.isImageConsent) {
+                repo?.updateProviderConsent(
+                    prompt.candidate.providerId,
+                    prompt.candidate.consent.copy(allowImages = true)
+                )
+            }
+            sendMessageInternal(
+                text = prompt.userText,
+                attachments = prompt.attachments,
+                parentId = prompt.parentId,
+                language = language,
+                paidConfirmedOnce = prompt.isPaidConfirmation,
+                clearComposer = true
+            )
+        }
+    }
+
+    fun retryMessage(assistantMessage: MessageEntity, language: AppLanguage) {
+        val msgs = _uiState.value.messages
+        val idx = msgs.indexOfFirst { it.id == assistantMessage.id }
+        val userMsg = if (idx > 0) msgs.subList(0, idx).lastOrNull { it.role == MessageRole.USER.name } else null
+        if (userMsg == null) return
+        val atts = _uiState.value.attachmentsByMessage[userMsg.id].orEmpty().map {
+            ChatAttachmentInput(it.id, it.privateRef, it.mimeType, it.sizeBytes, width = it.width, height = it.height)
+        }
+        sendMessageInternal(
+            text = userMsg.content,
+            attachments = atts,
+            parentId = userMsg.id,
+            language = language,
+            paidConfirmedOnce = false,
+            clearComposer = false
+        )
+    }
+
+    fun editUserTurnAndResend(originalMsg: MessageEntity, newText: String, language: AppLanguage) {
+        val clean = newText.trim()
+        if (clean.isEmpty()) return
+        val state = _uiState.value
+        val chatId = state.chatId ?: return
+        viewModelScope.launch {
+            // Preserve previous branch safely by marking downstream messages inactive instead of deleting!
+            if (!state.isTemporary && !state.isOfflineDemo) {
+                repo?.db?.messageDao()?.deactivateBranchFrom(chatId, originalMsg.createdAtMillis)
+            } else {
+                tempMessages.removeAll { it.createdAtMillis >= originalMsg.createdAtMillis }
+                _uiState.update { it.copy(messages = tempMessages.toList()) }
+            }
+            sendMessageInternal(
+                text = clean,
+                attachments = emptyList(),
+                parentId = originalMsg.parentId,
+                language = language,
+                paidConfirmedOnce = false,
+                clearComposer = false
+            )
+        }
+    }
+
+    fun branchFromMessage(message: MessageEntity) {
+        val state = _uiState.value
+        if (state.isTemporary || state.isOfflineDemo) return
+        val database = repo?.db ?: return
+        viewModelScope.launch {
+            val newChatId = UUID.randomUUID().toString()
+            val now = System.currentTimeMillis()
+            val newChat = ChatEntity(
+                id = newChatId,
+                title = "${state.chatTitle} (branch)",
+                mode = state.mode.name,
+                pinnedProviderId = state.pinnedCandidate?.providerId,
+                pinnedCredentialId = state.pinnedCandidate?.credentialId,
+                pinnedModelId = state.pinnedCandidate?.modelId,
+                createdAtMillis = now,
+                updatedAtMillis = now
+            )
+            database.chatDao().upsert(newChat)
+            val prefix = state.messages.filter { it.createdAtMillis <= message.createdAtMillis }
+            val cloned = prefix.map { it.copy(id = UUID.randomUUID().toString(), chatId = newChatId) }
+            database.messageDao().upsertAll(cloned)
+            openChat(newChatId)
+        }
+    }
+
+    fun toggleBookmark(msg: MessageEntity) {
+        val next = !msg.isBookmarked
+        if (_uiState.value.isTemporary || _uiState.value.isOfflineDemo) {
+            val idx = tempMessages.indexOfFirst { it.id == msg.id }
+            if (idx >= 0) {
+                tempMessages[idx] = tempMessages[idx].copy(isBookmarked = next)
+                _uiState.update { it.copy(messages = tempMessages.toList()) }
+            }
+            return
+        }
+        viewModelScope.launch {
+            repo?.db?.messageDao()?.setBookmarked(msg.id, next)
+        }
+    }
+
+    fun deleteMessage(msg: MessageEntity) {
+        if (_uiState.value.isTemporary || _uiState.value.isOfflineDemo) {
+            tempMessages.removeAll { it.id == msg.id }
+            _uiState.update { it.copy(messages = tempMessages.toList()) }
+            return
+        }
+        viewModelScope.launch {
+            repo?.db?.messageDao()?.deleteById(msg.id)
+        }
+    }
+
+    fun continueInterruptedReply(assistantMsg: MessageEntity, language: AppLanguage) {
+        val prompt = "Continue your previous reply cleanly from where it stopped. Do not repeat earlier paragraphs."
+        sendMessageInternal(
+            text = prompt,
+            attachments = emptyList(),
+            parentId = assistantMsg.id,
+            language = language,
+            paidConfirmedOnce = false,
+            clearComposer = false
+        )
+    }
+
+    fun stopGeneration() {
+        stoppedByUser = true
+        currentAttemptId?.let { container.providerRegistry.cancelAllForAttempt(it) }
+        activeStreamJob?.cancel()
+        activeStreamJob = null
+        _uiState.update { it.copy(isStreaming = false, turnState = TurnState.STOPPED) }
+    }
+
+    private fun sendMessageInternal(
+        text: String,
+        attachments: List<ChatAttachmentInput>,
+        parentId: String?,
+        language: AppLanguage,
+        paidConfirmedOnce: Boolean,
+        clearComposer: Boolean
+    ) {
+        stoppedByUser = false
+        val turnId = UUID.randomUUID().toString()
+        currentTurnId = turnId
+
+        activeStreamJob?.cancel()
+        activeStreamJob = viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    turnState = TurnState.CHECKING,
+                    statusNotice = null,
+                    isStreaming = true
+                )
+            }
+
+            val state = _uiState.value
+            val isAuto = state.pinnedCandidate == null && !state.isOfflineDemo
+            val strictFree = container.strictFreeEnabled.value
+            val now = System.currentTimeMillis()
+            val allCandidates = if (state.isOfflineDemo) {
+                listOfNotNull(state.pinnedCandidate)
+            } else {
+                repo?.getRouteCandidatesSnapshot().orEmpty()
+            }
+
+            val historyMessages = state.messages.filter {
+                it.role == MessageRole.USER.name || it.role == MessageRole.ASSISTANT.name
+            }
+            val gateCtx = GateRequestContext(
+                strictFreeEnabled = strictFree,
+                isAutoMode = isAuto,
+                includesContextHistory = historyMessages.isNotEmpty(),
+                hasAttachments = attachments.isNotEmpty(),
+                paidConfirmedByUserOnce = paidConfirmedOnce,
+                nowMillis = now
+            )
+
+            // Resolve candidate route(s) via CostPolicyGate + SmartAutoRouter BEFORE touching DB or secrets!
+            val rankedRoutes: List<Pair<RouteCandidate, String>> = if (state.isOfflineDemo && state.pinnedCandidate != null) {
+                listOf(state.pinnedCandidate to "Offline demo")
+            } else if (isAuto) {
+                val estPromptTokens = ContextBudgeter.estimateTokens(text) + attachments.sumOf { it.estimatedTokens }
+                SmartAutoRouter.rank(
+                    candidates = allCandidates,
+                    prompt = text,
+                    hasImages = attachments.isNotEmpty(),
+                    estimatedPromptTokens = estPromptTokens,
+                    currentRouteKey = null,
+                    gateContext = gateCtx
+                ).map { it.candidate to it.reason }
+            } else {
+                val pinned = state.pinnedCandidate
+                if (pinned == null) {
+                    emptyList()
+                } else {
+                    val fresh = allCandidates.firstOrNull {
+                        it.providerId == pinned.providerId &&
+                            it.credentialId == pinned.credentialId &&
+                            it.modelId == pinned.modelId
+                    } ?: pinned
+                    when (val decision = CostPolicyGate.evaluate(fresh, gateCtx)) {
+                        is GateDecision.Allow -> listOf(fresh to "Pinned model")
+                        is GateDecision.Deny -> {
+                            handleGateDenied(decision, fresh, text, attachments, parentId)
+                            return@launch
+                        }
+                    }
+                }
+            }
+
+            if (rankedRoutes.isEmpty()) {
+                _uiState.update {
+                    it.copy(
+                        isStreaming = false,
+                        turnState = TurnState.BLOCKED,
+                        statusNotice = if (attachments.isNotEmpty()) {
+                            "No vision-capable free model available. Check API keys, consent, or image support."
+                        } else {
+                            "No free model available. Check API keys, pricing evidence, and provider consent."
+                        }
+                    )
+                }
+                return@launch
+            }
+
+            // Ensure chat record exists for persistent chats
+            val chatId = ensureChatId(text, state)
+            val userMsgId = UUID.randomUUID().toString()
+            val userMsgEntity = MessageEntity(
+                id = userMsgId,
+                chatId = chatId,
+                parentId = parentId,
+                role = MessageRole.USER.name,
+                content = text,
+                state = TurnState.COMPLETE.name,
+                createdAtMillis = now
+            )
+            saveMessage(chatId, userMsgEntity, state.isTemporary || state.isOfflineDemo)
+            if (attachments.isNotEmpty()) {
+                val attEntities = attachments.map {
+                    AttachmentEntity(
+                        id = it.id,
+                        messageId = userMsgId,
+                        privateRef = it.privateRef,
+                        mimeType = it.mimeType,
+                        sizeBytes = it.sizeBytes,
+                        width = it.width,
+                        height = it.height,
+                        consentScope = rankedRoutes.first().first.providerId
+                    )
+                }
+                saveAttachments(userMsgId, attEntities, state.isTemporary || state.isOfflineDemo)
+            }
+
+            if (clearComposer) {
+                _uiState.update { it.copy(draft = "", pendingAttachments = emptyList()) }
+            }
+
+            val assistantMsgId = UUID.randomUUID().toString()
+            var assistantMsg = MessageEntity(
+                id = assistantMsgId,
+                chatId = chatId,
+                parentId = userMsgId,
+                role = MessageRole.ASSISTANT.name,
+                content = "",
+                state = TurnState.CONNECTING.name,
+                createdAtMillis = now + 1
+            )
+            saveMessage(chatId, assistantMsg, state.isTemporary || state.isOfflineDemo)
+
+            val historyTurns = historyMessages.map {
+                ChatTurnMessage(
+                    role = runCatching { MessageRole.valueOf(it.role) }.getOrDefault(MessageRole.USER),
+                    content = it.content
+                )
+            }
+            val currentTurn = ChatTurnMessage(MessageRole.USER, text, attachments)
+
+            val visited = mutableSetOf<String>()
+            var attemptCount = 0
+            var succeeded = false
+            var lastErrorMsg: String? = null
+
+            for ((candidate, reason) in rankedRoutes) {
+                if (stoppedByUser || attemptCount >= Constants.MAX_ATTEMPTS_PER_TURN) break
+                val routeKey = SmartAutoRouter.routeKey(candidate)
+                if (routeKey in visited) continue
+                visited.add(routeKey)
+                attemptCount++
+
+                // Re-verify gate IMMEDIATELY before attaching secret!
+                val recheck = CostPolicyGate.evaluate(
+                    candidate,
+                    gateCtx.copy(nowMillis = System.currentTimeMillis())
+                )
+                if (recheck is GateDecision.Deny) {
+                    lastErrorMsg = recheck.detail
+                    continue
+                }
+                val approvedStatus = (recheck as GateDecision.Allow).status
+
+                val apiKey = if (candidate.providerType.isFake) {
+                    ""
+                } else {
+                    val key = container.vault.readSecret(candidate.vaultRef)
+                    if (key == null) {
+                        lastErrorMsg = "API key unavailable for ${candidate.providerName}."
+                        continue
+                    }
+                    key
+                }
+
+                val budgeted = ContextBudgeter.fit(
+                    systemPrompt = language.replyInstruction,
+                    historyTurns = historyTurns,
+                    currentUserTurn = currentTurn,
+                    modelContextLimit = candidate.contextLimit,
+                    includeHistory = candidate.consent.allowContext || candidate.providerType.isFake
+                )
+
+                val attemptId = UUID.randomUUID().toString()
+                currentAttemptId = attemptId
+                val adapter = container.providerRegistry.adapterFor(candidate.providerType)
+                val switchLabel = if (attemptCount > 1) {
+                    "Switched to ${candidate.modelDisplayName} · $reason"
+                } else null
+
+                assistantMsg = assistantMsg.copy(
+                    state = TurnState.CONNECTING.name,
+                    providerId = candidate.providerId,
+                    providerName = candidate.providerName,
+                    modelId = candidate.modelId,
+                    costStatus = approvedStatus.name,
+                    switchReason = switchLabel,
+                    omittedContextCount = budgeted.omittedMessageCount
+                )
+                saveMessage(chatId, assistantMsg, state.isTemporary || state.isOfflineDemo)
+                _uiState.update {
+                    it.copy(
+                        activeProviderLabel = candidate.providerName,
+                        activeModelLabel = candidate.modelDisplayName,
+                        turnState = TurnState.CONNECTING,
+                        lastOmittedContextCount = budgeted.omittedMessageCount
+                    )
+                }
+
+                val buffer = StringBuilder()
+                var lastFlushMs = 0L
+                var hasEmittedOutput = false
+                var attemptFailed: app.arsumind.android.domain.NormalizedApiError? = null
+                var finalLatency: Long? = null
+                var finalFirstToken: Long? = null
+                var usagePrompt: Int? = null
+                var usageComp: Int? = null
+                var usageTotal: Int? = null
+                var usageCost: Double? = null
+                var usageSource = UsageSource.UNKNOWN
+
+                adapter.streamChat(
+                    StreamChatRequest(
+                        turnId = turnId,
+                        attemptId = attemptId,
+                        config = AdapterConfig(
+                            providerId = candidate.providerId,
+                            providerType = candidate.providerType,
+                            baseUrl = candidate.baseUrl,
+                            customHeaders = candidate.customHeaders,
+                            quotaGroup = candidate.quotaGroup
+                        ),
+                        apiKey = apiKey,
+                        modelId = candidate.modelId,
+                        messages = budgeted.messagesToSend,
+                        loadAttachmentBytes = { att -> container.attachmentStore.readDecryptedBytes(att.privateRef) }
+                    )
+                ).collect { evt ->
+                    if (stoppedByUser) return@collect
+                    when (evt) {
+                        is StreamEvent.Start -> {
+                            _uiState.update { it.copy(turnState = TurnState.STREAMING) }
+                        }
+                        is StreamEvent.Delta -> {
+                            hasEmittedOutput = true
+                            buffer.append(evt.text)
+                            val t = System.currentTimeMillis()
+                            if (t - lastFlushMs >= 90L) {
+                                lastFlushMs = t
+                                assistantMsg = assistantMsg.copy(
+                                    content = buffer.toString(),
+                                    state = TurnState.STREAMING.name
+                                )
+                                saveMessage(chatId, assistantMsg, state.isTemporary || state.isOfflineDemo)
+                            }
+                        }
+                        is StreamEvent.Usage -> {
+                            if (evt.usage.source != UsageSource.UNKNOWN) {
+                                usagePrompt = evt.usage.promptTokens
+                                usageComp = evt.usage.completionTokens
+                                usageTotal = evt.usage.totalTokens
+                                usageCost = evt.usage.estimatedCostUsd
+                                usageSource = evt.usage.source
+                            }
+                            evt.rateLimit?.let { rl ->
+                                repo?.db?.rateLimitDao()?.upsert(
+                                    RateLimitEntity(
+                                        quotaGroup = rl.quotaGroup,
+                                        remainingRequests = rl.remainingRequests,
+                                        remainingTokens = rl.remainingTokens,
+                                        resetAtMillis = rl.resetAtMillis,
+                                        cooldownUntilMillis = null,
+                                        updatedAtMillis = System.currentTimeMillis()
+                                    )
+                                )
+                            }
+                        }
+                        is StreamEvent.Finish -> {
+                            finalLatency = evt.latencyMs
+                            finalFirstToken = evt.firstTokenMs
+                        }
+                        is StreamEvent.Failure -> {
+                            attemptFailed = evt.error
+                        }
+                    }
+                }
+
+                // Record attempt stats (metadata only — NEVER store prompt text in attempts!)
+                val attemptStatus = when {
+                    stoppedByUser -> "CANCELLED"
+                    attemptFailed != null -> "FAILED"
+                    else -> "SUCCESS"
+                }
+                if (!candidate.providerType.isFake) {
+                    repo?.db?.attemptDao()?.upsert(
+                        AttemptEntity(
+                            id = attemptId,
+                            turnId = turnId,
+                            providerId = candidate.providerId,
+                            modelId = candidate.modelId,
+                            quotaGroup = candidate.quotaGroup,
+                            route = candidate.baseUrl,
+                            status = attemptStatus,
+                            errorKind = attemptFailed?.kind?.name,
+                            startedAtMillis = System.currentTimeMillis(),
+                            latencyMs = finalLatency,
+                            firstTokenMs = finalFirstToken,
+                            promptTokens = usagePrompt,
+                            completionTokens = usageComp,
+                            totalTokens = usageTotal,
+                            estimatedCostUsd = usageCost,
+                            tokenSource = usageSource.name
+                        )
+                    )
+                }
+
+                if (stoppedByUser) {
+                    assistantMsg = assistantMsg.copy(
+                        content = buffer.toString(),
+                        state = TurnState.STOPPED.name,
+                        latencyMs = finalLatency,
+                        firstTokenMs = finalFirstToken
+                    )
+                    saveMessage(chatId, assistantMsg, state.isTemporary || state.isOfflineDemo)
+                    break
+                }
+
+                val err = attemptFailed
+                if (err == null) {
+                    assistantMsg = assistantMsg.copy(
+                        content = buffer.toString(),
+                        state = TurnState.COMPLETE.name,
+                        latencyMs = finalLatency,
+                        firstTokenMs = finalFirstToken,
+                        promptTokens = usagePrompt,
+                        completionTokens = usageComp,
+                        totalTokens = usageTotal,
+                        tokenSource = usageSource.name
+                    )
+                    saveMessage(chatId, assistantMsg, state.isTemporary || state.isOfflineDemo)
+                    succeeded = true
+                    break
+                } else {
+                    // Persist 429 cooldown for this quota group
+                    RetryPolicy.computeCooldownMillis(err, System.currentTimeMillis())?.let { until ->
+                        repo?.db?.rateLimitDao()?.upsert(
+                            RateLimitEntity(
+                                quotaGroup = candidate.quotaGroup,
+                                cooldownUntilMillis = until,
+                                updatedAtMillis = System.currentTimeMillis()
+                            )
+                        )
+                    }
+                    lastErrorMsg = err.safeMessage
+                    repo?.logDiagnostic("stream", "${candidate.providerName} ${err.kind}: ${err.safeMessage}")
+
+                    val canFallback = RetryPolicy.shouldFallback(
+                        error = err,
+                        isAutoMode = isAuto,
+                        stoppedByUser = stoppedByUser,
+                        hasEmittedOutput = hasEmittedOutput,
+                        attemptCount = attemptCount
+                    )
+                    if (!canFallback) {
+                        assistantMsg = assistantMsg.copy(
+                            content = buffer.toString(),
+                            state = if (hasEmittedOutput) TurnState.INTERRUPTED.name else TurnState.BLOCKED.name,
+                            errorSummary = err.safeMessage,
+                            latencyMs = finalLatency,
+                            firstTokenMs = finalFirstToken
+                        )
+                        saveMessage(chatId, assistantMsg, state.isTemporary || state.isOfflineDemo)
+                        break
+                    }
+                }
+            }
+
+            if (!succeeded && !stoppedByUser && assistantMsg.state != TurnState.INTERRUPTED.name && assistantMsg.state != TurnState.BLOCKED.name) {
+                assistantMsg = assistantMsg.copy(
+                    state = TurnState.BLOCKED.name,
+                    errorSummary = lastErrorMsg ?: "All eligible routes exhausted."
+                )
+                saveMessage(chatId, assistantMsg, state.isTemporary || state.isOfflineDemo)
+            }
+
+            currentAttemptId = null
+            _uiState.update {
+                it.copy(
+                    isStreaming = false,
+                    turnState = when {
+                        stoppedByUser -> TurnState.STOPPED
+                        succeeded -> TurnState.COMPLETE
+                        else -> TurnState.BLOCKED
+                    },
+                    statusNotice = if (!succeeded && !stoppedByUser) lastErrorMsg else null
+                )
+            }
+        }
+    }
+
+    private fun handleGateDenied(
+        decision: GateDecision.Deny,
+        candidate: RouteCandidate,
+        text: String,
+        attachments: List<ChatAttachmentInput>,
+        parentId: String?
+    ) {
+        when (decision.reason) {
+            DenyReason.MISSING_IMAGE_CONSENT -> {
+                _uiState.update {
+                    it.copy(
+                        isStreaming = false,
+                        turnState = TurnState.WAITING_FOR_CONSENT,
+                        pendingConsent = PendingConsentPrompt(
+                            candidate = candidate,
+                            isPaidConfirmation = false,
+                            isImageConsent = true,
+                            userText = text,
+                            attachments = attachments,
+                            parentId = parentId
+                        )
+                    )
+                }
+            }
+            DenyReason.PAID_REQUIRES_MANUAL_CONFIRM -> {
+                _uiState.update {
+                    it.copy(
+                        isStreaming = false,
+                        turnState = TurnState.WAITING_FOR_CONSENT,
+                        pendingConsent = PendingConsentPrompt(
+                            candidate = candidate,
+                            isPaidConfirmation = true,
+                            isImageConsent = false,
+                            userText = text,
+                            attachments = attachments,
+                            parentId = parentId
+                        )
+                    )
+                }
+            }
+            else -> {
+                _uiState.update {
+                    it.copy(
+                        isStreaming = false,
+                        turnState = TurnState.BLOCKED,
+                        statusNotice = decision.detail
+                    )
+                }
+            }
+        }
+    }
+
+    private suspend fun ensureChatId(firstPrompt: String, state: ChatUiState): String {
+        val existing = state.chatId
+        if (existing != null) {
+            if (!state.isTemporary && !state.isOfflineDemo) {
+                val chat = repo?.db?.chatDao()?.getChat(existing)
+                if (chat != null) {
+                    repo.db.chatDao().upsert(chat.copy(updatedAtMillis = System.currentTimeMillis()))
+                }
+            }
+            return existing
+        }
+        val newId = UUID.randomUUID().toString()
+        val title = repo?.generateLocalTitle(firstPrompt) ?: firstPrompt.take(40)
+        val now = System.currentTimeMillis()
+        val entity = ChatEntity(
+            id = newId,
+            title = title,
+            mode = state.mode.name,
+            pinnedProviderId = state.pinnedCandidate?.providerId,
+            pinnedCredentialId = state.pinnedCandidate?.credentialId,
+            pinnedModelId = state.pinnedCandidate?.modelId,
+            createdAtMillis = now,
+            updatedAtMillis = now
+        )
+        repo?.db?.chatDao()?.upsert(entity)
+        _uiState.update { it.copy(chatId = newId, chatTitle = title) }
+        chatObserveJob?.cancel()
+        chatObserveJob = viewModelScope.launch {
+            repo?.db?.messageDao()?.observeActiveMessages(newId)?.collect { msgs ->
+                _uiState.update { it.copy(messages = msgs) }
+            }
+        }
+        attachObserveJob?.cancel()
+        attachObserveJob = viewModelScope.launch {
+            repo?.db?.attachmentDao()?.observeForChat(newId)?.collect { atts ->
+                _uiState.update { it.copy(attachmentsByMessage = atts.groupBy { a -> a.messageId }) }
+            }
+        }
+        return newId
+    }
+
+    private suspend fun saveMessage(chatId: String, msg: MessageEntity, ephemeral: Boolean) {
+        if (ephemeral) {
+            val idx = tempMessages.indexOfFirst { it.id == msg.id }
+            if (idx >= 0) tempMessages[idx] = msg else tempMessages.add(msg)
+            _uiState.update { it.copy(messages = tempMessages.toList()) }
+        } else {
+            repo?.db?.messageDao()?.upsert(msg)
+        }
+    }
+
+    private suspend fun saveAttachments(msgId: String, list: List<AttachmentEntity>, ephemeral: Boolean) {
+        if (ephemeral) {
+            tempAttachments[msgId] = list
+            _uiState.update { it.copy(attachmentsByMessage = tempAttachments.toMap()) }
+        } else {
+            repo?.db?.attachmentDao()?.upsertAll(list)
+        }
+    }
+}

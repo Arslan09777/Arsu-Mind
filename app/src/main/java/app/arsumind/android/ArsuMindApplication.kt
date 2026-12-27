@@ -1,0 +1,56 @@
+package app.arsumind.android.app
+
+import android.app.Application
+import android.content.Context
+import androidx.work.CoroutineWorker
+import androidx.work.ExistingPeriodicWorkPolicy
+import androidx.work.PeriodicWorkRequestBuilder
+import androidx.work.WorkManager
+import androidx.work.WorkerParameters
+import app.arsumind.android.domain.Constants
+import coil.ImageLoader
+import coil.ImageLoaderFactory
+import java.util.concurrent.TimeUnit
+
+class ArsuMindApplication : Application(), ImageLoaderFactory {
+    lateinit var container: AppContainer
+        private set
+
+    override fun onCreate() {
+        super.onCreate()
+        container = AppContainer(this)
+        scheduleMaintenance()
+    }
+
+    override fun newImageLoader(): ImageLoader {
+        // Private disk cache disabled to avoid storing decrypted image thumbnails in shared cache.
+        return ImageLoader.Builder(this)
+            .diskCache(null)
+            .crossfade(false)
+            .build()
+    }
+
+    private fun scheduleMaintenance() {
+        val work = PeriodicWorkRequestBuilder<MaintenanceWorker>(24, TimeUnit.HOURS).build()
+        WorkManager.getInstance(this).enqueueUniquePeriodicWork(
+            "arsu_maintenance_cleanup",
+            ExistingPeriodicWorkPolicy.KEEP,
+            work
+        )
+    }
+}
+
+class MaintenanceWorker(
+    appContext: Context,
+    params: WorkerParameters
+) : CoroutineWorker(appContext, params) {
+    override suspend fun doWork(): Result {
+        val app = applicationContext as? ArsuMindApplication ?: return Result.success()
+        val repo = app.container.repository ?: return Result.success()
+        repo.cleanupOrphanFiles()
+        repo.db.chatDao().purgeExpiredTrash(
+            System.currentTimeMillis() - Constants.TRASH_RETENTION_MS
+        )
+        return Result.success()
+    }
+}

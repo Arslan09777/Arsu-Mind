@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Solid monochrome A legs -->
+    <path
+        android:pathData="M33,73 L54,29 L75,73"
+        android:strokeWidth="8"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+    <!-- Split crossbar leaving clear gap around junction (54,57) -->
+    <path
+        android:pathData="M41,57 H46.5"
+        android:strokeWidth="6"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeLineCap="round" />
+    <path
+        android:pathData="M61.5,57 H67"
+        android:strokeWidth="6"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeLineCap="round" />
+    <!-- Center junction dot inside the gap -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M54,53.2 A3.8,3.8 0 1,0 54,60.8 A3.8,3.8 0 1,0 54,53.2 Z" />
+</vector>

@@ -1,0 +1,944 @@
+package app.arsumind.android.feature.chat
+
+import android.content.Intent
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.Send
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.AddComment
+import androidx.compose.material.icons.rounded.Bookmark
+import androidx.compose.material.icons.rounded.BookmarkBorder
+import androidx.compose.material.icons.rounded.CameraAlt
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.ForkRight
+import androidx.compose.material.icons.rounded.Image
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.Menu
+import androidx.compose.material.icons.rounded.MoreVert
+import androidx.compose.material.icons.rounded.PhotoLibrary
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material.icons.rounded.Shield
+import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material.icons.rounded.VisibilityOff
+import androidx.compose.material.icons.rounded.Warning
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.content.FileProvider
+import app.arsumind.android.core.design.AppLanguage
+import app.arsumind.android.core.design.ArsuMark
+import app.arsumind.android.core.design.ArsuSpacing
+import app.arsumind.android.core.design.ArsuTheme
+import app.arsumind.android.core.design.ArsuType
+import app.arsumind.android.core.design.CostStatusBadge
+import app.arsumind.android.core.design.MarkdownText
+import app.arsumind.android.core.design.StatusPill
+import app.arsumind.android.core.security.HostValidator
+import app.arsumind.android.data.AttachmentEntity
+import app.arsumind.android.data.AttachmentStore
+import app.arsumind.android.data.MessageEntity
+import app.arsumind.android.domain.ChatAttachmentInput
+import app.arsumind.android.domain.CostStatus
+import app.arsumind.android.domain.MessageRole
+import app.arsumind.android.domain.TurnState
+import kotlinx.coroutines.launch
+import java.io.File
+import java.util.UUID
+
+@Composable
+fun ChatScreen(
+    viewModel: ChatViewModel,
+    attachmentStore: AttachmentStore,
+    language: AppLanguage,
+    showMenuButton: Boolean,
+    onOpenDrawer: () -> Unit,
+    onOpenModelsManager: () -> Unit,
+    onOpenSettings: () -> Unit,
+    onOpenApiKeys: () -> Unit
+) {
+    val state by viewModel.uiState.collectAsState()
+    val strictFree by viewModel.strictFreeEnabled.collectAsState()
+    val candidates by viewModel.candidates.collectAsState()
+
+    val colors = ArsuTheme.colors
+    val s = ArsuTheme.strings
+    val context = LocalContext.current
+    val clipboard = LocalClipboardManager.current
+    val scope = rememberCoroutineScope()
+    val snackbar = remember { SnackbarHostState() }
+    val listState = rememberLazyListState()
+
+    var showAttachMenu by remember { mutableStateOf(false) }
+    var editingMessage by remember { mutableStateOf<MessageEntity?>(null) }
+    var editingText by remember { mutableStateOf("") }
+    var pendingCameraUri by remember { mutableStateOf<Uri?>(null) }
+
+    val photoPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri -> uri?.let { viewModel.attachImage(it) } }
+
+    val cameraLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.TakePicture()
+    ) { success ->
+        if (success) pendingCameraUri?.let { viewModel.attachImage(it) }
+        pendingCameraUri = null
+    }
+
+    LaunchedEffect(state.toastMessage) {
+        state.toastMessage?.let {
+            snackbar.showSnackbar(it)
+            viewModel.clearToast()
+        }
+    }
+
+    val isAtBottom by remember {
+        derivedStateOf {
+            val layout = listState.layoutInfo
+            val total = layout.totalItemsCount
+            if (total == 0) true
+            else (layout.visibleItemsInfo.lastOrNull()?.index ?: 0) >= total - 2
+        }
+    }
+
+    LaunchedEffect(state.messages.size) {
+        if (isAtBottom && state.messages.isNotEmpty()) {
+            listState.animateScrollToItem(state.messages.lastIndex)
+        }
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(colors.canvas)
+            .statusBarsPadding()
+            .navigationBarsPadding()
+            .imePadding()
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .widthIn(max = ArsuSpacing.tabletChatMaxWidth)
+                .align(Alignment.TopCenter)
+        ) {
+            // A. Top bar (64dp)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .defaultMinSize(minHeight = 64.dp)
+                    .padding(horizontal = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                if (showMenuButton) {
+                    IconButton(onClick = onOpenDrawer, modifier = Modifier.size(48.dp)) {
+                        Icon(Icons.Rounded.Menu, contentDescription = "Menu", tint = colors.primaryText)
+                    }
+                } else {
+                    Spacer(Modifier.width(12.dp))
+                }
+
+                // Model dropdown pill
+                Surface(
+                    modifier = Modifier
+                        .weight(1f, fill = false)
+                        .padding(horizontal = 4.dp)
+                        .clip(RoundedCornerShape(999.dp))
+                        .clickable { viewModel.showModelPicker(true) },
+                    shape = RoundedCornerShape(999.dp),
+                    color = colors.surface,
+                    border = BorderStroke(1.dp, colors.divider)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = when {
+                                state.isOfflineDemo -> "Offline Demo"
+                                state.pinnedCandidate != null -> state.pinnedCandidate!!.modelDisplayName
+                                else -> s.smartAuto
+                            },
+                            style = ArsuType.button,
+                            color = colors.primaryText,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Icon(Icons.Rounded.KeyboardArrowDown, contentDescription = null, tint = colors.secondaryText, modifier = Modifier.size(18.dp))
+                    }
+                }
+
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(
+                        onClick = { viewModel.startTemporaryChat() },
+                        modifier = Modifier.size(48.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.VisibilityOff,
+                            contentDescription = s.tempChat,
+                            tint = if (state.isTemporary) colors.cyanFocus else colors.secondaryText,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                    IconButton(
+                        onClick = { viewModel.startNewChat() },
+                        modifier = Modifier.size(48.dp)
+                    ) {
+                        Icon(Icons.Rounded.AddComment, contentDescription = s.newChat, tint = colors.primaryText)
+                    }
+                }
+            }
+
+            // Compact status row: Free only badge (tap opens details, NOT direct toggle!) + provider
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = ArsuSpacing.horizontalMargin, vertical = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                StatusPill(
+                    label = if (strictFree) s.freeOnly else s.paidAllowed,
+                    icon = if (strictFree) Icons.Rounded.Shield else Icons.Rounded.Warning,
+                    tint = if (strictFree) colors.freeSuccess else colors.errorBlocked,
+                    onClick = { viewModel.showPricingSheet(true) }
+                )
+                if (state.isOfflineDemo) {
+                    StatusPill(
+                        label = s.offlineDemoLabel,
+                        icon = Icons.Rounded.Lock,
+                        tint = colors.cyanFocus
+                    )
+                } else if (state.activeProviderLabel.isNotBlank()) {
+                    Text(
+                        text = state.activeProviderLabel,
+                        style = ArsuType.metadata,
+                        color = colors.secondaryText,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+
+            // Temporary chat persistent privacy banner
+            if (state.isTemporary) {
+                Surface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = ArsuSpacing.horizontalMargin, vertical = 6.dp),
+                    shape = RoundedCornerShape(12.dp),
+                    color = colors.cyanFocus.copy(alpha = 0.12f),
+                    border = BorderStroke(1.dp, colors.cyanFocus.copy(alpha = 0.4f))
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(Icons.Rounded.VisibilityOff, contentDescription = null, tint = colors.cyanFocus, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text(s.tempChatBanner, style = ArsuType.metadata, color = colors.cyanFocus)
+                    }
+                }
+            }
+
+            // B. Empty state vs C. Conversation
+            Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                if (state.messages.isEmpty()) {
+                    EmptyChatView(
+                        isOfflineDemo = state.isOfflineDemo,
+                        hasKeys = candidates.isNotEmpty(),
+                        onPickSuggestion = { viewModel.updateDraft(it) },
+                        onOpenApiKeys = onOpenApiKeys
+                    )
+                } else {
+                    LazyColumn(
+                        state = listState,
+                        modifier = Modifier.fillMaxSize(),
+                        contentPadding = PaddingValues(horizontal = ArsuSpacing.horizontalMargin, vertical = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(16.dp)
+                    ) {
+                        items(state.messages, key = { it.id }) { msg ->
+                            MessageItemView(
+                                message = msg,
+                                attachments = state.attachmentsByMessage[msg.id].orEmpty(),
+                                onCopy = {
+                                    clipboard.setText(AnnotatedString(msg.content))
+                                    scope.launch { snackbar.showSnackbar(s.copied) }
+                                },
+                                onRetry = { viewModel.retryMessage(msg, language) },
+                                onContinue = { viewModel.continueInterruptedReply(msg, language) },
+                                onToggleBookmark = { viewModel.toggleBookmark(msg) },
+                                onEditUser = {
+                                    editingMessage = msg
+                                    editingText = msg.content
+                                },
+                                onBranch = { viewModel.branchFromMessage(msg) },
+                                onShare = {
+                                    val send = Intent(Intent.ACTION_SEND).apply {
+                                        type = "text/plain"
+                                        putExtra(Intent.EXTRA_TEXT, msg.content)
+                                    }
+                                    context.startActivity(Intent.createChooser(send, s.share))
+                                },
+                                onDelete = { viewModel.deleteMessage(msg) },
+                                onLinkClick = { url -> viewModel.requestOpenLink(url) },
+                                onCopiedCode = { scope.launch { snackbar.showSnackbar(s.copied) } }
+                            )
+                        }
+                    }
+
+                    if (!isAtBottom && state.messages.isNotEmpty()) {
+                        Surface(
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .padding(bottom = 8.dp)
+                                .clickable {
+                                    scope.launch { listState.animateScrollToItem(state.messages.lastIndex) }
+                                },
+                            shape = RoundedCornerShape(999.dp),
+                            color = colors.raisedSheet,
+                            border = BorderStroke(1.dp, colors.cyanFocus.copy(alpha = 0.5f))
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(Icons.Rounded.KeyboardArrowDown, contentDescription = null, tint = colors.cyanFocus, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text(s.jumpToLatest, style = ArsuType.metadata, color = colors.primaryText)
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Status / notice bar (polite accessibility announcement ONLY on status transitions)
+            val turnBanner = when (state.turnState) {
+                TurnState.CHECKING -> s.stateChecking
+                TurnState.CONNECTING -> s.stateConnecting
+                TurnState.WAITING_FOR_CONSENT -> s.stateWaitingConsent
+                else -> state.statusNotice
+            }
+            if (!turnBanner.isNullOrBlank()) {
+                Surface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = ArsuSpacing.horizontalMargin, vertical = 4.dp)
+                        .semantics { liveRegion = LiveRegionMode.Polite },
+                    shape = RoundedCornerShape(12.dp),
+                    color = if (state.turnState == TurnState.BLOCKED) colors.errorBlocked.copy(alpha = 0.14f) else colors.surface,
+                    border = BorderStroke(1.dp, if (state.turnState == TurnState.BLOCKED) colors.errorBlocked.copy(alpha = 0.5f) else colors.divider)
+                ) {
+                    Text(
+                        text = turnBanner,
+                        style = ArsuType.metadata,
+                        color = if (state.turnState == TurnState.BLOCKED) colors.errorBlocked else colors.secondaryText,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                    )
+                }
+            }
+
+            // D. Composer (min 56dp, radius 24dp)
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = ArsuSpacing.horizontalMargin, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                if (state.pendingAttachments.isNotEmpty()) {
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        items(state.pendingAttachments, key = { it.id }) { att ->
+                            PendingAttachmentChip(att) { viewModel.removePendingAttachment(att.id) }
+                        }
+                    }
+                }
+
+                Surface(
+                    modifier = Modifier.fillMaxWidth().defaultMinSize(minHeight = 56.dp),
+                    shape = RoundedCornerShape(ArsuSpacing.composerRadius),
+                    color = colors.surface,
+                    border = BorderStroke(1.5.dp, colors.divider)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 6.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
+                        verticalAlignment = Alignment.Bottom
+                    ) {
+                        Box {
+                            IconButton(
+                                onClick = { showAttachMenu = true },
+                                modifier = Modifier.size(48.dp)
+                            ) {
+                                Icon(Icons.Rounded.Add, contentDescription = s.attachPhoto, tint = colors.primaryText)
+                            }
+                            DropdownMenu(
+                                expanded = showAttachMenu,
+                                onDismissRequest = { showAttachMenu = false },
+                                containerColor = colors.raisedSheet
+                            ) {
+                                DropdownMenuItem(
+                                    text = { Text(s.pickFromGallery, color = colors.primaryText) },
+                                    leadingIcon = { Icon(Icons.Rounded.PhotoLibrary, contentDescription = null, tint = colors.cyanFocus) },
+                                    onClick = {
+                                        showAttachMenu = false
+                                        photoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text(s.takePhoto, color = colors.primaryText) },
+                                    leadingIcon = { Icon(Icons.Rounded.CameraAlt, contentDescription = null, tint = colors.cyanFocus) },
+                                    onClick = {
+                                        showAttachMenu = false
+                                        val file = File(attachmentStore.cameraDir, "cap_${UUID.randomUUID()}.jpg")
+                                        val uri = FileProvider.getUriForFile(
+                                            context,
+                                            "${context.packageName}.fileprovider",
+                                            file
+                                        )
+                                        pendingCameraUri = uri
+                                        cameraLauncher.launch(uri)
+                                    }
+                                )
+                            }
+                        }
+
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(horizontal = 4.dp, vertical = 12.dp)
+                        ) {
+                            if (state.draft.isEmpty()) {
+                                Text(s.askArsu, style = ArsuType.messageBody, color = colors.secondaryText.copy(alpha = 0.7f))
+                            }
+                            BasicTextField(
+                                value = state.draft,
+                                onValueChange = { viewModel.updateDraft(it) },
+                                textStyle = ArsuType.messageBody.copy(color = colors.primaryText),
+                                maxLines = 6,
+                                cursorBrush = SolidColor(colors.cyanFocus),
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
+
+                        val canSend = state.draft.isNotBlank() || state.pendingAttachments.isNotEmpty()
+                        Surface(
+                            modifier = Modifier
+                                .size(48.dp)
+                                .clip(CircleShape)
+                                .clickable(enabled = state.isStreaming || canSend) {
+                                    if (state.isStreaming) {
+                                        viewModel.stopGeneration()
+                                    } else {
+                                        viewModel.sendCurrentDraft(language)
+                                    }
+                                }
+                                .semantics {
+                                    contentDescription = if (state.isStreaming) s.stopGenerating else s.send
+                                },
+                            shape = CircleShape,
+                            color = when {
+                                state.isStreaming -> colors.errorBlocked
+                                canSend -> colors.primary
+                                else -> colors.raisedSheet
+                            }
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = if (state.isStreaming) Icons.Rounded.Stop else Icons.AutoMirrored.Rounded.Send,
+                                    contentDescription = null,
+                                    tint = when {
+                                        state.isStreaming -> colors.canvas
+                                        canSend -> colors.onPrimary
+                                        else -> colors.secondaryText.copy(alpha = 0.5f)
+                                    },
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        SnackbarHost(
+            hostState = snackbar,
+            modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 84.dp)
+        )
+    }
+
+    // Bottom sheets
+    if (state.showModelPicker) {
+        ModelPickerBottomSheet(
+            candidates = candidates,
+            selectedCandidate = state.pinnedCandidate,
+            isAutoMode = state.pinnedCandidate == null,
+            strictFreeEnabled = strictFree,
+            hasPendingImages = state.pendingAttachments.isNotEmpty(),
+            onSelectAuto = { viewModel.selectAutoMode() },
+            onSelectManual = { viewModel.selectManualModel(it) },
+            onOpenModelsManager = onOpenModelsManager,
+            onDismiss = { viewModel.showModelPicker(false) }
+        )
+    }
+
+    if (state.showPricingSheet) {
+        PricingPolicyBottomSheet(
+            strictFreeEnabled = strictFree,
+            activeProviderName = state.activeProviderLabel,
+            activeModelName = state.activeModelLabel,
+            onOpenSettings = onOpenSettings,
+            onDismiss = { viewModel.showPricingSheet(false) }
+        )
+    }
+
+    // Image / Paid explicit confirmation dialog
+    state.pendingConsent?.let { prompt ->
+        AlertDialog(
+            onDismissRequest = { viewModel.dismissConsentPrompt() },
+            containerColor = colors.raisedSheet,
+            title = {
+                Text(
+                    text = if (prompt.isPaidConfirmation) s.paidConfirmTitle else s.sharePhotoWith(prompt.candidate.providerName),
+                    style = ArsuType.screenTitle,
+                    color = colors.primaryText
+                )
+            },
+            text = {
+                Text(
+                    text = if (prompt.isPaidConfirmation) {
+                        "${s.paidConfirmBody}\n\n${prompt.candidate.providerName} · ${prompt.candidate.modelDisplayName}"
+                    } else {
+                        "${s.consentImages}: ${prompt.candidate.providerName} (${prompt.candidate.modelDisplayName})"
+                    },
+                    style = ArsuType.metadata.copy(fontSize = 14.sp),
+                    color = colors.secondaryText
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = { viewModel.approvePendingConsentAndSend(language) }) {
+                    Text(
+                        text = if (prompt.isPaidConfirmation) s.allowPaidOnce else s.confirm,
+                        color = if (prompt.isPaidConfirmation) colors.errorBlocked else colors.cyanFocus
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { viewModel.dismissConsentPrompt() }) {
+                    Text(s.cancel, color = colors.secondaryText)
+                }
+            }
+        )
+    }
+
+    // External link domain confirmation dialog
+    state.pendingExternalUrl?.let { url ->
+        val domain = remember(url) { HostValidator.extractHostOrFallback(url) }
+        AlertDialog(
+            onDismissRequest = { viewModel.dismissExternalLink() },
+            containerColor = colors.raisedSheet,
+            title = { Text(s.openExternalLinkTitle, style = ArsuType.screenTitle, color = colors.primaryText) },
+            text = { Text(s.openExternalLinkBody(domain), style = ArsuType.metadata.copy(fontSize = 14.sp), color = colors.secondaryText) },
+            confirmButton = {
+                TextButton(onClick = {
+                    viewModel.dismissExternalLink()
+                    runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }
+                }) {
+                    Text(s.continueBtn, color = colors.cyanFocus)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { viewModel.dismissExternalLink() }) {
+                    Text(s.cancel, color = colors.secondaryText)
+                }
+            }
+        )
+    }
+
+    // Temporary chat discard prompt
+    if (state.showDiscardTempDialog) {
+        AlertDialog(
+            onDismissRequest = { viewModel.dismissDiscardTempDialog() },
+            containerColor = colors.raisedSheet,
+            title = { Text(s.tempChatDiscardTitle, style = ArsuType.screenTitle, color = colors.primaryText) },
+            text = { Text(s.tempChatDiscardBody, style = ArsuType.metadata.copy(fontSize = 14.sp), color = colors.secondaryText) },
+            confirmButton = {
+                TextButton(onClick = { viewModel.confirmDiscardTemporaryChat() }) {
+                    Text(s.discard, color = colors.errorBlocked)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { viewModel.dismissDiscardTempDialog() }) {
+                    Text(s.stay, color = colors.primaryText)
+                }
+            }
+        )
+    }
+
+    // Edit user turn dialog (preserves previous branch)
+    editingMessage?.let { msg ->
+        AlertDialog(
+            onDismissRequest = { editingMessage = null },
+            containerColor = colors.raisedSheet,
+            title = { Text(s.editTurn, style = ArsuType.button, color = colors.primaryText) },
+            text = {
+                OutlinedTextField(
+                    value = editingText,
+                    onValueChange = { editingText = it },
+                    modifier = Modifier.fillMaxWidth()
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    editingMessage = null
+                    viewModel.editUserTurnAndResend(msg, editingText, language)
+                }) {
+                    Text(s.send, color = colors.cyanFocus)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { editingMessage = null }) {
+                    Text(s.cancel, color = colors.secondaryText)
+                }
+            }
+        )
+    }
+}
+
+@Composable
+private fun EmptyChatView(
+    isOfflineDemo: Boolean,
+    hasKeys: Boolean,
+    onPickSuggestion: (String) -> Unit,
+    onOpenApiKeys: () -> Unit
+) {
+    val colors = ArsuTheme.colors
+    val s = ArsuTheme.strings
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(horizontal = ArsuSpacing.sectionGap),
+        verticalArrangement = Arrangement.Center,
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        ArsuMark(size = 48.dp, knockoutColor = colors.canvas)
+        Spacer(Modifier.height(16.dp))
+        Text(
+            text = s.emptyHeading,
+            style = ArsuType.screenTitle,
+            color = colors.primaryText,
+            textAlign = TextAlign.Center
+        )
+        if (isOfflineDemo && !hasKeys) {
+            Spacer(Modifier.height(8.dp))
+            Text(
+                text = s.offlineDemoHint,
+                style = ArsuType.metadata,
+                color = colors.secondaryText,
+                textAlign = TextAlign.Center
+            )
+            Spacer(Modifier.height(10.dp))
+            TextButton(onClick = onOpenApiKeys) {
+                Text(s.addApiKey, color = colors.cyanFocus)
+            }
+        }
+        Spacer(Modifier.height(24.dp))
+
+        listOf(s.suggestion1, s.suggestion2, s.suggestion3).forEach { chip ->
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 5.dp)
+                    .clickable { onPickSuggestion(chip) },
+                shape = RoundedCornerShape(16.dp),
+                color = colors.surface,
+                border = BorderStroke(1.dp, colors.divider)
+            ) {
+                Text(
+                    text = chip,
+                    style = ArsuType.metadata.copy(fontSize = 14.sp),
+                    color = colors.primaryText,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun PendingAttachmentChip(att: ChatAttachmentInput, onRemove: () -> Unit) {
+    val colors = ArsuTheme.colors
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = colors.raisedSheet,
+        border = BorderStroke(1.dp, colors.cyanFocus.copy(alpha = 0.5f))
+    ) {
+        Row(
+            modifier = Modifier.padding(start = 10.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Icon(Icons.Rounded.Image, contentDescription = null, tint = colors.cyanFocus, modifier = Modifier.size(16.dp))
+            Spacer(Modifier.width(6.dp))
+            Text(
+                text = "${att.sizeBytes / 1024} KB",
+                style = ArsuType.metadata,
+                color = colors.primaryText
+            )
+            IconButton(onClick = onRemove, modifier = Modifier.size(28.dp)) {
+                Icon(Icons.Rounded.Close, contentDescription = "Remove", tint = colors.secondaryText, modifier = Modifier.size(16.dp))
+            }
+        }
+    }
+}
+
+@Composable
+private fun MessageItemView(
+    message: MessageEntity,
+    attachments: List<AttachmentEntity>,
+    onCopy: () -> Unit,
+    onRetry: () -> Unit,
+    onContinue: () -> Unit,
+    onToggleBookmark: () -> Unit,
+    onEditUser: () -> Unit,
+    onBranch: () -> Unit,
+    onShare: () -> Unit,
+    onDelete: () -> Unit,
+    onLinkClick: (String) -> Unit,
+    onCopiedCode: () -> Unit
+) {
+    val colors = ArsuTheme.colors
+    val s = ArsuTheme.strings
+    val isUser = message.role == MessageRole.USER.name
+    var showMore by remember { mutableStateOf(false) }
+
+    if (isUser) {
+        Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterEnd) {
+            Surface(
+                modifier = Modifier.widthIn(max = 310.dp),
+                shape = RoundedCornerShape(
+                    topStart = ArsuSpacing.bubbleRadius,
+                    topEnd = ArsuSpacing.bubbleRadius,
+                    bottomStart = ArsuSpacing.bubbleRadius,
+                    bottomEnd = 6.dp
+                ),
+                color = colors.userBubble
+            ) {
+                Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
+                    if (attachments.isNotEmpty()) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.padding(bottom = 6.dp)) {
+                            attachments.forEach { att ->
+                                StatusPill(
+                                    label = "${att.sizeBytes / 1024} KB",
+                                    icon = Icons.Rounded.Image,
+                                    tint = colors.cyanFocus
+                                )
+                            }
+                        }
+                    }
+                    Text(message.content, style = ArsuType.messageBody, color = colors.primaryText)
+                    Row(
+                        modifier = Modifier.align(Alignment.End).padding(top = 2.dp),
+                        horizontalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        IconButton(onClick = onEditUser, modifier = Modifier.size(32.dp)) {
+                            Icon(Icons.Rounded.Edit, contentDescription = s.editTurn, tint = colors.secondaryText, modifier = Modifier.size(15.dp))
+                        }
+                        IconButton(onClick = onCopy, modifier = Modifier.size(32.dp)) {
+                            Icon(Icons.Rounded.ContentCopy, contentDescription = s.copy, tint = colors.secondaryText, modifier = Modifier.size(15.dp))
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            // Actual provider & model header
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = message.modelId?.ifBlank { null } ?: message.providerName ?: "Arsu",
+                    style = ArsuType.metadata.copy(fontWeight = FontWeight.SemiBold),
+                    color = colors.primary
+                )
+                message.costStatus?.let { raw ->
+                    runCatching { CostStatus.valueOf(raw) }.getOrNull()?.let { st ->
+                        CostStatusBadge(st, compact = true)
+                    }
+                }
+            }
+
+            if (message.omittedContextCount > 0) {
+                Text(
+                    text = s.contextOmittedCount(message.omittedContextCount),
+                    style = ArsuType.metadata,
+                    color = colors.limitedWarning
+                )
+            }
+
+            if (message.content.isNotBlank()) {
+                MarkdownText(
+                    markdown = message.content,
+                    onLinkClick = onLinkClick,
+                    onCopied = onCopiedCode
+                )
+            }
+
+            if (message.state == TurnState.INTERRUPTED.name || message.state == TurnState.STOPPED.name || message.state == TurnState.BLOCKED.name) {
+                val label = when (message.state) {
+                    TurnState.INTERRUPTED.name -> s.stateInterrupted
+                    TurnState.STOPPED.name -> s.stateStopped
+                    else -> s.stateBlocked
+                }
+                val tint = if (message.state == TurnState.BLOCKED.name) colors.errorBlocked else colors.limitedWarning
+                Text(
+                    text = buildString {
+                        append(label)
+                        if (!message.errorSummary.isNullOrBlank()) append(" · ${message.errorSummary}")
+                    },
+                    style = ArsuType.metadata,
+                    color = tint
+                )
+                if (message.state == TurnState.INTERRUPTED.name || message.state == TurnState.STOPPED.name) {
+                    TextButton(onClick = onContinue, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)) {
+                        Text(s.continueReply, style = ArsuType.metadata, color = colors.cyanFocus)
+                    }
+                }
+            }
+
+            // Footer: "Groq · <model> · 2.3 s" (omit unknown details)
+            val footerParts = buildList {
+                message.providerName?.takeIf { it.isNotBlank() }?.let { add(it) }
+                message.modelId?.takeIf { it.isNotBlank() }?.let { add(it) }
+                message.latencyMs?.let { add(String.format("%.1f s", it / 1000.0)) }
+                message.switchReason?.takeIf { it.isNotBlank() }?.let { add(it) }
+            }
+            if (footerParts.isNotEmpty()) {
+                Text(
+                    text = footerParts.joinToString(" · "),
+                    style = ArsuType.metadata,
+                    color = colors.secondaryText
+                )
+            }
+
+            // Action bar
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                IconButton(onClick = onCopy, modifier = Modifier.size(40.dp)) {
+                    Icon(Icons.Rounded.ContentCopy, contentDescription = s.copy, tint = colors.secondaryText, modifier = Modifier.size(18.dp))
+                }
+                IconButton(onClick = onRetry, modifier = Modifier.size(40.dp)) {
+                    Icon(Icons.Rounded.Refresh, contentDescription = s.retry, tint = colors.secondaryText, modifier = Modifier.size(18.dp))
+                }
+                IconButton(onClick = onToggleBookmark, modifier = Modifier.size(40.dp)) {
+                    Icon(
+                        imageVector = if (message.isBookmarked) Icons.Rounded.Bookmark else Icons.Rounded.BookmarkBorder,
+                        contentDescription = s.bookmark,
+                        tint = if (message.isBookmarked) colors.cyanFocus else colors.secondaryText,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+                Box {
+                    IconButton(onClick = { showMore = true }, modifier = Modifier.size(40.dp)) {
+                        Icon(Icons.Rounded.MoreVert, contentDescription = s.more, tint = colors.secondaryText, modifier = Modifier.size(18.dp))
+                    }
+                    DropdownMenu(
+                        expanded = showMore,
+                        onDismissRequest = { showMore = false },
+                        containerColor = colors.raisedSheet
+                    ) {
+                        DropdownMenuItem(
+                            text = { Text(s.alternateReply, color = colors.primaryText) },
+                            leadingIcon = { Icon(Icons.Rounded.Refresh, contentDescription = null, tint = colors.cyanFocus) },
+                            onClick = { showMore = false; onRetry() }
+                        )
+                        DropdownMenuItem(
+                            text = { Text(s.branchChat, color = colors.primaryText) },
+                            leadingIcon = { Icon(Icons.Rounded.ForkRight, contentDescription = null, tint = colors.primary) },
+                            onClick = { showMore = false; onBranch() }
+                        )
+                        DropdownMenuItem(
+                            text = { Text(s.share, color = colors.primaryText) },
+                            leadingIcon = { Icon(Icons.Rounded.Share, contentDescription = null, tint = colors.secondaryText) },
+                            onClick = { showMore = false; onShare() }
+                        )
+                        DropdownMenuItem(
+                            text = { Text(s.delete, color = colors.errorBlocked) },
+                            leadingIcon = { Icon(Icons.Rounded.Delete, contentDescription = null, tint = colors.errorBlocked) },
+                            onClick = { showMore = false; onDelete() }
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
