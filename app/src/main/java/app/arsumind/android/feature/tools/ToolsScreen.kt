@@ -110,12 +110,24 @@ fun ToolsScreen(
             contentPadding = PaddingValues(bottom = 28.dp)
         ) {
             item {
-                Text(
-                    text = if (isHl) "Asli Excel (.xlsx), PDF, Word (.docx), Slides (.pptx) aur GST calculator — sab phone par locally."
-                    else "Real local Excel (.xlsx), PDF, Word (.docx), Slides (.pptx), and deterministic GST/profit tools.",
-                    style = ArsuType.metadata,
-                    color = colors.secondaryText
-                )
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    color = colors.primary.copy(alpha = .10f),
+                    shape = RoundedCornerShape(24.dp)
+                ) {
+                    Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text(if (isHl) "Nayi file" else "New document", style = ArsuType.screenTitle, color = colors.primaryText)
+                        Text(if (isHl) "Format chuno aur phone par file banao." else "Choose a format to start on this device.", color = colors.secondaryText, style = ArsuType.metadata)
+                        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            listOf("PDF", "XLSX", "DOCX", "PPTX").forEach { kind ->
+                                Surface(
+                                    modifier = Modifier.clickable { showQuickDoc = kind },
+                                    color = colors.surface, shape = RoundedCornerShape(14.dp)
+                                ) { Text(kind, Modifier.padding(14.dp), color = colors.primary, style = ArsuType.button) }
+                            }
+                        }
+                    }
+                }
             }
             ToolRegistry.all.forEach { tool ->
                 item(key = tool.id.name) {
@@ -141,8 +153,8 @@ fun ToolsScreen(
                                         else "Extract the attached photo/bill into a clean Markdown table with Product, Quantity, and Price columns so I can export it as an Excel (.xlsx) file."
                                     )
                                     ArsuToolId.INVOICE_GENERATOR -> onStartChatWithPrompt(
-                                        if (isHl) "Ek professional business invoice table banao (Item, Qty, Unit Price, Total) with sample lines."
-                                        else "Create a professional business invoice in Markdown table format (Item, Qty, Unit Price, Total)."
+                                        if (isHl) "Ek professional invoice banao. Pehle seller, client, date, items, quantity, rate aur tax ki details poochho."
+                                        else "Draft an invoice. Ask me for business, client, date, items, quantities, prices and tax before drafting."
                                     )
                                     ArsuToolId.QUOTATION_GENERATOR -> onStartChatWithPrompt(
                                         if (isHl) "Client ke liye professional quotation banao headings aur pricing table ke saath."
@@ -156,7 +168,8 @@ fun ToolsScreen(
                                         if (isHl) "Is task ko step-by-step plan karo aur final output table/report mein do:"
                                         else "Plan this task step by step and produce a structured final report:"
                                     )
-                                    else -> onOpenFiles()
+                                    ArsuToolId.CSV_EXPORT -> showQuickDoc = "CSV"
+                                    ArsuToolId.FILE_CONVERTER -> showQuickDoc = "Convert"
                                 }
                             },
                         shape = RoundedCornerShape(16.dp),
@@ -164,7 +177,9 @@ fun ToolsScreen(
                         border = BorderStroke(1.dp, colors.divider)
                     ) {
                         Row(modifier = Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Icon(icon, contentDescription = null, tint = colors.cyanFocus, modifier = Modifier.size(24.dp))
+                            Surface(shape = RoundedCornerShape(14.dp), color = colors.cyanFocus.copy(alpha = .09f)) {
+                                Icon(icon, contentDescription = null, tint = colors.cyanFocus, modifier = Modifier.padding(11.dp).size(22.dp))
+                            }
                             Spacer(Modifier.width(12.dp))
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(if (isHl) tool.titleHl else tool.titleEn, style = ArsuType.button, color = colors.primaryText)
@@ -228,10 +243,12 @@ fun ToolsScreen(
                         val wb = XlsxGenerator.builtInTemplate(selected)
                         container.fileManager.saveXlsxFromWorkbook(selected, wb)
                             .onSuccess { file ->
-                                snackbar.showSnackbar("Created ${file.name}")
-                                container.fileManager.shareIntent(file).onSuccess {
-                                    context.startActivity(Intent.createChooser(it, file.name))
-                                }
+                                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                                container.fileManager.shareIntent(file)
+                            }.onSuccess {
+                                    runCatching { context.startActivity(Intent.createChooser(it, file.name)) }
+                                    .onFailure { snackbar.showSnackbar("ARSU Files · ${file.name}") }
+                                }.onFailure { snackbar.showSnackbar("ARSU Files · ${file.name}") }
                             }
                             .onFailure { snackbar.showSnackbar(it.message ?: "Export failed") }
                     }
@@ -244,38 +261,55 @@ fun ToolsScreen(
     }
 
     showQuickDoc?.let { kind ->
-        var title by remember { mutableStateOf("ARSU Mind $kind") }
-        var body by remember { mutableStateOf("# Heading\n- Point 1\n- Point 2") }
+        var format by remember(kind) { mutableStateOf(if (kind == "Convert") "PDF" else kind) }
+        var title by remember { mutableStateOf("") }
+        var body by remember { mutableStateOf("") }
+        var busy by remember { mutableStateOf(false) }
+        var failure by remember { mutableStateOf<String?>(null) }
         AlertDialog(
-            onDismissRequest = { showQuickDoc = null },
+            onDismissRequest = { if (!busy) showQuickDoc = null },
             containerColor = colors.raisedSheet,
-            title = { Text("Create $kind", color = colors.primaryText) },
+            title = { Text(if (isHl) "$format banao" else "Create $format", color = colors.primaryText) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(title, { title = it }, label = { Text("Title") }, singleLine = true)
-                    OutlinedTextField(body, { body = it }, label = { Text("Content (Markdown supported)") }, minLines = 4, maxLines = 8)
+                    if (kind == "Convert") {
+                        Row(Modifier.horizontalScroll(rememberScrollState())) {
+                            listOf("PDF","XLSX","DOCX","CSV","PPTX").forEach { ext ->
+                                FilterChip(selected = ext == format, onClick = { format = ext }, label = { Text(ext) })
+                            }
+                        }
+                    }
+                    failure?.let { Text(it, color = colors.errorBlocked) }
+                    OutlinedTextField(title, { title = it }, label = { Text(if (isHl) "Title likho" else "Title") }, singleLine = true)
+                    OutlinedTextField(body, { body = it }, label = { Text(if (isHl) "Text ya Markdown table paste karo" else "Paste text or a Markdown table") }, minLines = 4, maxLines = 8)
                 }
             },
             confirmButton = {
-                TextButton(onClick = {
-                    showQuickDoc = null
+                TextButton(enabled = !busy && title.isNotBlank() && body.isNotBlank(), onClick = {
+                    busy = true
                     scope.launch {
-                        val res = when (kind) {
+                        val res = when (format) {
+                            "CSV" -> container.fileManager.saveCsvFromMarkdown(title, body)
+                            "XLSX" -> container.fileManager.saveXlsxFromMarkdown(title, body)
                             "PDF" -> container.fileManager.savePdfFromMarkdown(title, body)
                             "DOCX" -> container.fileManager.saveDocxFromMarkdown(title, body)
                             else -> container.fileManager.savePptxFromMarkdown(title, body)
                         }
+                        busy = false
                         res.onSuccess { file ->
-                            snackbar.showSnackbar("Created ${file.name}")
-                            container.fileManager.shareIntent(file).onSuccess {
-                                context.startActivity(Intent.createChooser(it, file.name))
-                            }
-                        }.onFailure { snackbar.showSnackbar(it.message ?: "Export failed") }
+                            showQuickDoc = null
+                            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                                container.fileManager.shareIntent(file)
+                            }.onSuccess {
+                                runCatching { context.startActivity(Intent.createChooser(it, file.name)) }
+                                    .onFailure { snackbar.showSnackbar("ARSU Files · ${file.name}") }
+                            }.onFailure { snackbar.showSnackbar("ARSU Files · ${file.name}") }
+                        }.onFailure { failure = it.message ?: "Export failed" }
                     }
-                }) { Text("Generate & Share", color = colors.cyanFocus) }
+                }) { Text(if (busy) "…" else if (isHl) "Banao aur share karo" else "Create & share", color = colors.cyanFocus) }
             },
             dismissButton = {
-                TextButton(onClick = { showQuickDoc = null }) { Text(s.cancel, color = colors.secondaryText) }
+                TextButton(enabled = !busy, onClick = { showQuickDoc = null }) { Text(s.cancel, color = colors.secondaryText) }
             }
         )
     }

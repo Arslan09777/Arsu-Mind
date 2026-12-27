@@ -22,6 +22,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
@@ -97,7 +99,7 @@ class ArsuRepository(
         rateLimits
     ) { provs, creds, mods, evs, rls ->
         buildRouteCandidates(provs, creds, mods, evs, rls, emptyList())
-    }
+    }.flowOn(Dispatchers.Default).conflate()
 
     suspend fun getRouteCandidatesSnapshot(): List<RouteCandidate> = withContext(Dispatchers.IO) {
         val provs = db.providerDao().getAll()
@@ -122,12 +124,13 @@ class ArsuRepository(
         val rlMap = rls.associateBy { it.quotaGroup }
         val attemptStats = attempts.groupBy { "${it.providerId}:${it.modelId}" }
 
+        val grouped = mods.groupBy { it.providerId }
         val out = mutableListOf<RouteCandidate>()
         creds.forEach { cred ->
             val prov = provMap[cred.providerId] ?: return@forEach
             val type = ProviderType.fromId(prov.adapterType)
             val customHeaders = parseHeaders(prov.customHeadersJson)
-            val provModels = mods.filter { it.providerId == prov.id }
+            val provModels = grouped[prov.id].orEmpty()
             provModels.forEach { model ->
                 val evEntity = model.costEvidenceId?.let { evMap[it] }
                 val evidence = evEntity?.let {

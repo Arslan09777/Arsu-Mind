@@ -35,6 +35,7 @@ data class XlsxWorkbook(
  *   formula-injection sanitization, and leading-zero string preservation.
  */
 object XlsxGenerator {
+    private val identifier = Regex("""\b(id|phone|mobile|sku|pincode|pin code|zip code|gstin|account number|invoice no)\b""")
 
     /**
      * Prevents spreadsheet formula injection (CSV/Excel DDE attacks) on untrusted text values.
@@ -58,8 +59,8 @@ object XlsxGenerator {
         if (hasLeadingZeroInt) {
             return XlsxCell.Text(trimmed)
         }
-        val isCurrency = trimmed.contains('₹') || trimmed.startsWith("Rs", ignoreCase = true)
-        val numVal = cleanNum.toDoubleOrNull()
+        val isCurrency = trimmed.startsWith("INR", true) || trimmed.contains('₹') || trimmed.startsWith("Rs", ignoreCase = true)
+        val numVal = cleanNum.toDoubleOrNull()?.takeIf { it.isFinite() }
         return if (numVal != null && cleanNum.length <= 15) {
             XlsxCell.NumberCell(numVal, currencyInr = isCurrency)
         } else {
@@ -145,7 +146,15 @@ object XlsxGenerator {
             val cells = mutableListOf<XlsxCell>()
             val baseCols = tableRows.first().size
             for (c in 0 until baseCols) {
-                cells.add(parseSmartCell(rawRow.getOrNull(c).orEmpty()))
+                val value = rawRow.getOrNull(c).orEmpty()
+                val label = headers[c].trim().lowercase()
+                val cell = when {
+                    identifier.containsMatchIn(label) -> XlsxCell.Text(value)
+                    value.endsWith("%") -> value.dropLast(1).trim().toDoubleOrNull()?.takeIf { it.isFinite() }
+                        ?.let { XlsxCell.NumberCell(it / 100, percent = true) } ?: XlsxCell.Text(value)
+                    else -> parseSmartCell(value)
+                }
+                cells.add(cell)
             }
             var rowTotalVal: BigDecimal? = null
             if (addComputedTotalCol && hasQtyAndPrice != null) {
@@ -406,7 +415,7 @@ object XlsxGenerator {
         sheet.rows.forEachIndexed { rIdx, row ->
             val rNum = rIdx + 1
             val isHeader = rIdx == 0 && sheet.freezeHeader
-            append("""<row r="$rNum">""")
+            append(if (isHeader) """<row r="$rNum" ht="27" customHeight="1">""" else """<row r="$rNum">""")
             row.forEachIndexed { cIdx, cell ->
                 val ref = "${colLetter(cIdx)}$rNum"
                 when (cell) {

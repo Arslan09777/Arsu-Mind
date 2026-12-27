@@ -114,6 +114,12 @@ import app.arsumind.android.domain.CostStatus
 import app.arsumind.android.domain.MessageRole
 import app.arsumind.android.domain.TurnState
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.Dispatchers
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.horizontalScroll
+import app.arsumind.android.core.export.DocumentLayout
 import java.io.File
 import java.util.UUID
 
@@ -141,6 +147,66 @@ fun ChatScreen(
     val scope = rememberCoroutineScope()
     val snackbar = remember { SnackbarHostState() }
     val listState = rememberLazyListState()
+
+    var export by remember(state.chatId) { mutableStateOf<Pair<MessageEntity, String>?>(null) }
+    var exporting by remember { mutableStateOf(false) }
+    val hl = language == AppLanguage.HINGLISH
+    export?.let { (msg, kind) ->
+        var title by remember(msg.id) { mutableStateOf(DocumentLayout.title(msg.content)) }
+        var draft by remember(msg.id) { mutableStateOf(msg.content) }
+        var error by remember { mutableStateOf<String?>(null) }
+        AlertDialog(
+            onDismissRequest = { if (!exporting) export = null },
+            containerColor = colors.raisedSheet,
+            title = { Text(if (hl) "$kind banao" else "Create $kind", color = colors.primaryText) },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    androidx.compose.material3.OutlinedTextField(
+                        title, { title = it.take(80) }, label = { Text(if (hl) "File ka naam" else "Title") },
+                        enabled = !exporting, singleLine = true
+                    )
+                    androidx.compose.material3.OutlinedTextField(
+                        draft, { draft = it; error = null }, label = { Text(if (hl) "Content check karo" else "Review content") },
+                        enabled = !exporting, minLines = 4, maxLines = 10
+                    )
+                    if (kind == "XLSX") Text(if (hl) "Har table alag sheet mein aayegi." else "Each table becomes a worksheet.", color = colors.secondaryText)
+                    if (state.isTemporary) Text(if (hl) "Yeh copy ARSU Files mein rahegi." else "This copy will stay in ARSU Files.", color = colors.limitedWarning)
+                    error?.let { Text(it, color = colors.errorBlocked) }
+                }
+            },
+            confirmButton = {
+                TextButton(enabled = !exporting && title.isNotBlank() && draft.isNotBlank(), onClick = {
+                    exporting = true
+                    scope.launch {
+                        try {
+                            val manager = requireNotNull(fileManager)
+                            val chat = state.chatId.takeUnless { state.isTemporary }
+                            val messageId = msg.id.takeUnless { state.isTemporary }
+                            val file = when (kind) {
+                                "PDF" -> manager.savePdfFromMarkdown(title.trim(), draft, chat, messageId)
+                                "XLSX" -> manager.saveXlsxFromMarkdown(title.trim(), draft, chat, messageId)
+                                "CSV" -> manager.saveCsvFromMarkdown(title.trim(), draft, chat, messageId)
+                                else -> manager.saveDocxFromMarkdown(title.trim(), draft, chat, messageId)
+                            }.getOrThrow()
+                            export = null
+                            val intent = withContext(Dispatchers.IO) { manager.shareIntent(file) }
+                            val shared = runCatching {
+                                context.startActivity(Intent.createChooser(intent.getOrThrow(), file.name))
+                            }.isSuccess
+                            if (!shared) snackbar.showSnackbar(if (hl) "ARSU Files mein save hua" else "Saved in ARSU Files")
+                        } catch (cancel: kotlinx.coroutines.CancellationException) {
+                            throw cancel
+                        } catch (e: Exception) {
+                            error = if (kind == "XLSX" && e is IllegalArgumentException)
+                                if (hl) "Excel ke liye headings aur rows wali table chahiye." else "Add a table with headers and at least one row."
+                            else if (hl) "File save nahi hui. Storage check karo." else "Could not save file. Check device storage."
+                        } finally { exporting = false }
+                    }
+                }) { Text(if (exporting) "…" else if (hl) "Save aur share" else "Save & share") }
+            },
+            dismissButton = { TextButton(enabled = !exporting, onClick = { export = null }) { Text(s.cancel) } }
+        )
+    }
 
     var showAttachMenu by remember { mutableStateOf(false) }
     var editingMessage by remember { mutableStateOf<MessageEntity?>(null) }
@@ -365,66 +431,7 @@ fun ChatScreen(
                                     }
                                     context.startActivity(Intent.createChooser(send, s.share))
                                 },
-                                onExportPdf = {
-                                    scope.launch {
-                                        val title = state.chatTitle.ifBlank { "ARSU Mind Report" }
-                                        if (fileManager != null) {
-                                            fileManager.savePdfFromMarkdown(title, msg.content, state.chatId, msg.id)
-                                                .onSuccess { entity ->
-                                                    snackbar.showSnackbar("Saved ${entity.name} to ARSU Files")
-                                                    fileManager.shareIntent(entity).onSuccess {
-                                                        context.startActivity(Intent.createChooser(it, s.exportPdf))
-                                                    }
-                                                }
-                                                .onFailure { err ->
-                                                    snackbar.showSnackbar("PDF export failed: ${err.message ?: "error"}")
-                                                }
-                                        } else {
-                                            DocumentExporter.exportPdfToShareUri(context, title, msg.content)
-                                                .onSuccess { uri ->
-                                                    val send = Intent(Intent.ACTION_SEND).apply {
-                                                        type = "application/pdf"
-                                                        putExtra(Intent.EXTRA_STREAM, uri)
-                                                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                                    }
-                                                    context.startActivity(Intent.createChooser(send, s.exportPdf))
-                                                }
-                                                .onFailure { err ->
-                                                    snackbar.showSnackbar("PDF export failed: ${err.message ?: "error"}")
-                                                }
-                                        }
-                                    }
-                                },
-                                onExportCsv = {
-                                    scope.launch {
-                                        val title = state.chatTitle.ifBlank { "ARSU Mind Sheet" }
-                                        if (fileManager != null) {
-                                            fileManager.saveXlsxFromMarkdown(title, msg.content, state.chatId, msg.id)
-                                                .onSuccess { entity ->
-                                                    snackbar.showSnackbar("Saved ${entity.name} to ARSU Files")
-                                                    fileManager.shareIntent(entity).onSuccess {
-                                                        context.startActivity(Intent.createChooser(it, entity.name))
-                                                    }
-                                                }
-                                                .onFailure { err ->
-                                                    snackbar.showSnackbar("Excel export failed: ${err.message ?: "error"}")
-                                                }
-                                        } else {
-                                            DocumentExporter.exportCsvToShareUri(context, title, msg.content)
-                                                .onSuccess { uri ->
-                                                    val send = Intent(Intent.ACTION_SEND).apply {
-                                                        type = "text/csv"
-                                                        putExtra(Intent.EXTRA_STREAM, uri)
-                                                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                                    }
-                                                    context.startActivity(Intent.createChooser(send, s.exportExcelCsv))
-                                                }
-                                                .onFailure { err ->
-                                                    snackbar.showSnackbar("Excel export failed: ${err.message ?: "error"}")
-                                                }
-                                        }
-                                    }
-                                },
+                                onExport = { kind -> export = msg to kind },
                                 onDelete = { viewModel.deleteMessage(msg) },
                                 onLinkClick = { url -> viewModel.requestOpenLink(url) },
                                 onCopiedCode = { scope.launch { snackbar.showSnackbar(s.copied) } }
@@ -502,7 +509,7 @@ fun ChatScreen(
                     modifier = Modifier.fillMaxWidth().defaultMinSize(minHeight = 56.dp),
                     shape = RoundedCornerShape(ArsuSpacing.composerRadius),
                     color = colors.surface,
-                    border = BorderStroke(1.5.dp, colors.divider)
+                    border = BorderStroke(1.dp, if (state.draft.isEmpty()) colors.divider else colors.primary.copy(alpha = .6f))
                 ) {
                     Row(
                         modifier = Modifier
@@ -780,7 +787,13 @@ private fun EmptyChatView(
         verticalArrangement = Arrangement.Center,
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        ArsuMark(size = 48.dp, knockoutColor = colors.canvas)
+        Box(
+            Modifier.size(84.dp).background(
+                androidx.compose.ui.graphics.Brush.radialGradient(
+                    listOf(colors.primary.copy(alpha = .22f), colors.canvas)
+                ), CircleShape
+            ), contentAlignment = Alignment.Center
+        ) { ArsuMark(size = 52.dp, knockoutColor = colors.canvas) }
         Spacer(Modifier.height(16.dp))
         Text(
             text = s.emptyHeading,
@@ -803,7 +816,7 @@ private fun EmptyChatView(
         }
         Spacer(Modifier.height(24.dp))
 
-        listOf(s.suggestion1, s.suggestion2, s.suggestion3).forEach { chip ->
+        listOf(s.suggestion1, s.suggestion2, s.suggestion3).forEachIndexed { index, chip ->
             Surface(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -813,12 +826,11 @@ private fun EmptyChatView(
                 color = colors.surface,
                 border = BorderStroke(1.dp, colors.divider)
             ) {
-                Text(
-                    text = chip,
-                    style = ArsuType.metadata.copy(fontSize = 14.sp),
-                    color = colors.primaryText,
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp)
-                )
+                Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text("0${index+1}", style = ArsuType.metadata, color = colors.cyanFocus)
+                    Text(chip, style = ArsuType.button, color = colors.primaryText, modifier = Modifier.weight(1f).padding(horizontal = 12.dp))
+                    Text("↗", color = colors.primary)
+                }
             }
         }
     }
@@ -861,8 +873,7 @@ private fun MessageItemView(
     onEditUser: () -> Unit,
     onBranch: () -> Unit,
     onShare: () -> Unit,
-    onExportPdf: () -> Unit,
-    onExportCsv: () -> Unit,
+    onExport: (String) -> Unit,
     onDelete: () -> Unit,
     onLinkClick: (String) -> Unit,
     onCopiedCode: () -> Unit
@@ -939,7 +950,9 @@ private fun MessageItemView(
             }
 
             if (message.content.isNotBlank()) {
-                MarkdownText(
+                if (message.state == TurnState.STREAMING.name) {
+                    Text(message.content, style = ArsuType.messageBody, color = colors.primaryText)
+                } else MarkdownText(
                     markdown = message.content,
                     onLinkClick = onLinkClick,
                     onCopied = onCopiedCode
@@ -983,24 +996,15 @@ private fun MessageItemView(
                 )
             }
 
-            // Quick Excel/CSV chip automatically shown when AI reply contains a table
-            val hasTable = remember(message.content) {
-                message.content.contains('|') && DocumentExporter.hasMarkdownTable(message.content)
+            val ready = message.content.isNotBlank() && message.state != TurnState.STREAMING.name
+            val hasTable = remember(ready, message.content) {
+                ready && '|' in message.content && DocumentExporter.hasMarkdownTable(message.content)
             }
-            if (hasTable) {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    StatusPill(
-                        label = s.exportExcelCsv,
-                        icon = Icons.Rounded.TableChart,
-                        tint = colors.freeSuccess,
-                        onClick = onExportCsv
-                    )
-                    StatusPill(
-                        label = s.exportPdf,
-                        icon = Icons.Rounded.PictureAsPdf,
-                        tint = colors.cyanFocus,
-                        onClick = onExportPdf
-                    )
+            if (ready) {
+                Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    StatusPill(label = "PDF", icon = Icons.Rounded.PictureAsPdf, tint = colors.cyanFocus, onClick = { onExport("PDF") })
+                    StatusPill(label = "Word", icon = Icons.Rounded.TableChart, tint = colors.primary, onClick = { onExport("DOCX") })
+                    if (hasTable) StatusPill(label = "Excel", icon = Icons.Rounded.TableChart, tint = colors.freeSuccess, onClick = { onExport("XLSX") })
                 }
             }
 
@@ -1029,16 +1033,16 @@ private fun MessageItemView(
                         onDismissRequest = { showMore = false },
                         containerColor = colors.raisedSheet
                     ) {
-                        if (message.content.isNotBlank()) {
+                        if (ready) {
                             DropdownMenuItem(
                                 text = { Text(s.exportPdf, color = colors.primaryText) },
                                 leadingIcon = { Icon(Icons.Rounded.PictureAsPdf, contentDescription = null, tint = colors.cyanFocus) },
-                                onClick = { showMore = false; onExportPdf() }
+                                onClick = { showMore = false; onExport("PDF") }
                             )
                             DropdownMenuItem(
-                                text = { Text(s.exportExcelCsv, color = colors.primaryText) },
+                                text = { Text("CSV", color = colors.primaryText) },
                                 leadingIcon = { Icon(Icons.Rounded.TableChart, contentDescription = null, tint = colors.freeSuccess) },
-                                onClick = { showMore = false; onExportCsv() }
+                                onClick = { showMore = false; onExport("CSV") }
                             )
                         }
                         DropdownMenuItem(

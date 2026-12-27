@@ -158,14 +158,22 @@ fun FilesScreen(
                             entity = file,
                             isTrash = category == "TRASH",
                             onOpen = {
-                                container.fileManager.openIntent(file)
-                                    .onSuccess { runCatching { context.startActivity(Intent.createChooser(it, file.name)) } }
-                                    .onFailure { scope.launch { snackbar.showSnackbar(it.message ?: "Cannot open file") } }
+                                scope.launch {
+                                    val result = kotlinx.coroutines.withContext(Dispatchers.IO) {
+                                        container.fileManager.openIntent(file)
+                                    }
+                                    result.mapCatching { context.startActivity(Intent.createChooser(it, file.name)) }
+                                        .onFailure { snackbar.showSnackbar(it.message ?: file.name) }
+                                }
                             },
                             onShare = {
-                                container.fileManager.shareIntent(file)
-                                    .onSuccess { context.startActivity(Intent.createChooser(it, file.name)) }
-                                    .onFailure { scope.launch { snackbar.showSnackbar(it.message ?: "Cannot share file") } }
+                                scope.launch {
+                                    val result = kotlinx.coroutines.withContext(Dispatchers.IO) {
+                                        container.fileManager.shareIntent(file)
+                                    }
+                                    result.mapCatching { context.startActivity(Intent.createChooser(it, file.name)) }
+                                        .onFailure { snackbar.showSnackbar(it.message ?: file.name) }
+                                }
                             },
                             onFav = {
                                 scope.launch { repo?.db?.generatedFileDao()?.setFavorite(file.id, !file.isFavorite, System.currentTimeMillis()) }

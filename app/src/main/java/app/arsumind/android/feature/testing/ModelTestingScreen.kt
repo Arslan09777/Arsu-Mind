@@ -90,7 +90,8 @@ fun ModelTestingScreen(
     val credentials by (repo?.credentials?.collectAsState(initial = emptyList()) ?: remember { mutableStateOf(emptyList()) })
     val models by (repo?.models?.collectAsState(initial = emptyList()) ?: remember { mutableStateOf(emptyList()) })
     val evidence by (repo?.costEvidence?.collectAsState(initial = emptyList()) ?: remember { mutableStateOf(emptyList()) })
-    val candidates by (repo?.observeAllRouteCandidates()?.collectAsState(initial = emptyList()) ?: remember { mutableStateOf(emptyList()) })
+    val routes = remember(repo) { repo?.observeAllRouteCandidates() }
+    val candidates by (routes?.collectAsState(initial = emptyList()) ?: remember { mutableStateOf(emptyList()) })
     val policy by container.modelAccessPolicy.collectAsState()
     val progress by (repo?.modelHealthTester?.progress?.collectAsState() ?: remember { mutableStateOf(ModelTestProgress()) })
     val history by (repo?.modelHealthTester?.history?.collectAsState() ?: remember { mutableStateOf(emptyList()) })
@@ -104,7 +105,14 @@ fun ModelTestingScreen(
     var showHistory by remember { mutableStateOf(false) }
 
     val eligibleAll = remember(candidates) {
-        candidates.filter { !it.isHidden && !it.isRetired && it.capabilities.isChatCompatible }
+        candidates.filter { c ->
+            c.providerEnabled && c.credentialEnabled && !c.isHidden && !c.isRetired &&
+                c.capabilities.isChatCompatible && c.healthStatus != ModelHealthStatus.DEPRECATED &&
+                (c.providerType.isCustom || c.costEvidence?.status in setOf(
+                    app.arsumind.android.domain.CostStatus.VERIFIED_FREE,
+                    app.arsumind.android.domain.CostStatus.LIMITED_FREE
+                ))
+        }.distinctBy { it.providerId to it.modelId }
     }
     val untestedAll = remember(eligibleAll) {
         eligibleAll.filter { it.healthStatus == ModelHealthStatus.NOT_TESTED }
@@ -130,7 +138,7 @@ fun ModelTestingScreen(
             val started = repo?.modelHealthTester?.startQueue(
                 candidates = list,
                 mode = selectedMode,
-                allowUnapprovedLimitedFree = policy.enableLimitedFreeModels,
+                allowUnapprovedLimitedFree = !container.strictFreeEnabled.value && policy.enableLimitedFreeModels,
                 includeDeprecated = false
             ) ?: false
             scope.launch {
@@ -369,7 +377,7 @@ fun ModelTestingScreen(
                         )
                     }
                     val provModels = remember(models, prov.id) { models.filter { it.providerId == prov.id } }
-                    val provCandidates = remember(candidates, prov.id) { candidates.filter { it.providerId == prov.id && !it.isRetired && !it.isHidden && it.capabilities.isChatCompatible } }
+                    val provCandidates = remember(eligibleAll, prov.id) { eligibleAll.filter { it.providerId == prov.id } }
                     val provCreds = credByProv[prov.id].orEmpty()
                     val isExpanded = expandedProviderId == prov.id
                     val avgMs = remember(provModels) {
@@ -487,7 +495,7 @@ fun ModelTestingScreen(
                                                         scope.launch {
                                                             val out = repo?.modelHealthTester?.testSingleCandidate(
                                                                 cand,
-                                                                allowUnapprovedLimitedFree = policy.enableLimitedFreeModels || type.isCustom,
+                                                                allowUnapprovedLimitedFree = !container.strictFreeEnabled.value && policy.enableLimitedFreeModels || type.isCustom,
                                                                 mode = selectedMode
                                                             )
                                                             snackbar.showSnackbar("${m.modelId}: ${out?.healthStatus?.name ?: "done"}")
