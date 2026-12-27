@@ -44,7 +44,8 @@ data class CredentialEntity(
     val status: String,
     val lastTestedMillis: Long? = null,
     val lastTestNote: String = "",
-    val boundHost: String = ""
+    val boundHost: String = "",
+    val keyFingerprint: String = ""
 )
 
 @Entity(

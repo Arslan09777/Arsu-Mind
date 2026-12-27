@@ -84,6 +84,11 @@ import app.arsumind.android.feature.usage.UsageScreen
 import app.arsumind.android.feature.welcome.LanguageSelectorScreen
 import app.arsumind.android.feature.welcome.ProviderSetupWizardScreen
 import app.arsumind.android.feature.welcome.WelcomeScreen
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import app.arsumind.android.feature.keys.ApiKeysViewModel
+import app.arsumind.android.feature.keys.RepositoryApiKeyOperations
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
@@ -107,6 +112,7 @@ private enum class OnboardingStep {
 class MainActivity : FragmentActivity() {
     private lateinit var container: AppContainer
     private lateinit var chatViewModel: ChatViewModel
+    private lateinit var apiKeysViewModel: ApiKeysViewModel
     private var appLockEnabledCache: Boolean = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -115,7 +121,21 @@ class MainActivity : FragmentActivity() {
         enableEdgeToEdge()
 
         container = (application as ArsuMindApplication).container
-        chatViewModel = ChatViewModel(container)
+
+        val factory = object : ViewModelProvider.Factory {
+            @Suppress("UNCHECKED_CAST")
+            override fun <T : ViewModel> create(modelClass: Class<T>): T = when {
+                modelClass.isAssignableFrom(ChatViewModel::class.java) -> ChatViewModel(container) as T
+                modelClass.isAssignableFrom(ApiKeysViewModel::class.java) ->
+                    ApiKeysViewModel(RepositoryApiKeyOperations(container.repository)) as T
+                else -> throw IllegalArgumentException("Unknown ViewModel class: ${modelClass.name}")
+            }
+        }
+        val vmProvider = ViewModelProvider(this, factory)
+        chatViewModel = vmProvider[ChatViewModel::class.java]
+        apiKeysViewModel = vmProvider[ApiKeysViewModel::class.java]
+
+        val isColdStart = savedInstanceState == null
 
         setContent {
             val prefs by container.preferencesStore.preferencesFlow.collectAsState(initial = null)
@@ -133,11 +153,13 @@ class MainActivity : FragmentActivity() {
                 }
             }
 
-            // Enforce lock on cold start when enabled
-            LaunchedEffect(Unit) {
+            // Enforce lock ONLY on genuine cold start — never lock the user out on screen rotation!
+            LaunchedEffect(isColdStart) {
                 val p = container.preferencesStore.preferencesFlow.first()
                 appLockEnabledCache = p.appLockEnabled
-                container.appLockManager.enforceInitialLock(p.appLockEnabled)
+                if (isColdStart) {
+                    container.appLockManager.enforceInitialLock(p.appLockEnabled)
+                }
             }
 
             val currentPrefs = prefs
@@ -185,6 +207,7 @@ class MainActivity : FragmentActivity() {
                     !currentPrefs.onboardingComplete -> {
                         OnboardingHost(
                             container = container,
+                            apiKeysViewModel = apiKeysViewModel,
                             prefs = currentPrefs,
                             onFinished = { offline ->
                                 if (offline) chatViewModel.startOfflineDemoChat()
@@ -197,6 +220,7 @@ class MainActivity : FragmentActivity() {
                             container = container,
                             prefs = currentPrefs,
                             chatViewModel = chatViewModel,
+                            apiKeysViewModel = apiKeysViewModel,
                             activity = this@MainActivity
                         )
                     }
@@ -221,11 +245,12 @@ class MainActivity : FragmentActivity() {
 @Composable
 private fun OnboardingHost(
     container: AppContainer,
+    apiKeysViewModel: ApiKeysViewModel,
     prefs: AppPreferences,
     onFinished: (offline: Boolean) -> Unit
 ) {
     val scope = rememberCoroutineScope()
-    var step by remember {
+    var step by rememberSaveable {
         mutableStateOf(
             when {
                 prefs.language == null -> OnboardingStep.LANGUAGE
@@ -265,6 +290,7 @@ private fun OnboardingHost(
 
         OnboardingStep.SETUP -> ProviderSetupWizardScreen(
             container = container,
+            apiKeysViewModel = apiKeysViewModel,
             onComplete = {
                 scope.launch {
                     container.preferencesStore.setOnboardingComplete(complete = true, offlineDemo = false)
@@ -287,6 +313,7 @@ private fun MainAppShell(
     container: AppContainer,
     prefs: AppPreferences,
     chatViewModel: ChatViewModel,
+    apiKeysViewModel: ApiKeysViewModel,
     activity: FragmentActivity
 ) {
     val colors = ArsuTheme.colors
@@ -294,7 +321,7 @@ private fun MainAppShell(
     val activeChats by chatViewModel.activeChats.collectAsState()
     val drawerState = rememberDrawerState(DrawerValue.Closed)
     val scope = rememberCoroutineScope()
-    var route by remember { mutableStateOf(AppRoute.CHAT) }
+    var route by rememberSaveable { mutableStateOf(AppRoute.CHAT) }
 
     BackHandler(enabled = drawerState.isOpen || route != AppRoute.CHAT) {
         when {
@@ -381,6 +408,7 @@ private fun MainAppShell(
 
                 AppRoute.API_KEYS -> ApiKeysScreen(
                     container = container,
+                    viewModel = apiKeysViewModel,
                     onBack = { route = AppRoute.CHAT }
                 )
 

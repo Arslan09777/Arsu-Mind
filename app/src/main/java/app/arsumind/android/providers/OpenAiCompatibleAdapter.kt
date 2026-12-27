@@ -73,66 +73,128 @@ class OpenAiCompatibleAdapter(
     }
 
     override suspend fun testAuth(config: AdapterConfig, apiKey: String): AuthTestResult = withContext(Dispatchers.IO) {
+        val trimmedKey = apiKey.trim()
+        if (trimmedKey.isEmpty()) {
+            return@withContext AuthTestResult(
+                status = CredentialStatus.REJECTED,
+                error = NormalizedApiError(ApiErrorKind.UNAUTHORIZED_401, safeMessage = "API key cannot be empty.")
+            )
+        }
         val baseUrl = validateConfig(config).getOrElse {
             return@withContext AuthTestResult(
                 status = CredentialStatus.REJECTED,
                 error = NormalizedApiError(ApiErrorKind.INVALID_INPUT_400, safeMessage = it.message ?: "Invalid endpoint URL")
             )
         }
-        val modelsRes = listModels(config.copy(baseUrl = baseUrl), apiKey)
+        val modelsRes = listModels(config.copy(baseUrl = baseUrl), trimmedKey)
         modelsRes.fold(
             onSuccess = { models ->
                 // Note: OpenRouter /models is public so list success alone does NOT prove key validity!
                 if (config.providerType == ProviderType.OPENROUTER) {
-                    val keyCheck = runCatching {
-                        val req = Request.Builder()
-                            .url("$baseUrl/auth/key")
-                            .header("Authorization", "Bearer $apiKey")
-                            .get()
-                            .build()
-                        client.newCall(req).execute().use { resp -> resp.code }
-                    }.getOrNull()
-
-                    return@fold when (keyCheck) {
-                        in 200..299 -> AuthTestResult(
-                            status = CredentialStatus.KEY_ACCEPTED,
-                            models = models,
-                            note = "Key accepted via OpenRouter /auth/key."
-                        )
-                        401 -> AuthTestResult(
-                            status = CredentialStatus.REJECTED,
-                            models = models,
-                            error = ErrorNormalizer.fromHttpStatus(401, null, null),
-                            note = "Model list is public, but OpenRouter rejected your API key."
-                        )
-                        403 -> AuthTestResult(
-                            status = CredentialStatus.ACCESS_DENIED,
-                            models = models,
-                            error = ErrorNormalizer.fromHttpStatus(403, null, null)
-                        )
-                        else -> AuthTestResult(
-                            status = CredentialStatus.LIST_LOADED_KEY_UNVERIFIED,
-                            models = models,
-                            note = "List loaded, key unverified."
-                        )
-                    }
+                    return@fold verifyOpenRouterKey(baseUrl, trimmedKey, models)
+                }
+                val note = if (config.providerType.isCustom) {
+                    "Models listed (${models.size}). If this endpoint exposes a public /models list, run a chat turn to verify auth."
+                } else {
+                    "Models listed (${models.size}). Key accepted by /models endpoint."
+                }
+                val status = if (config.providerType.isCustom) {
+                    CredentialStatus.LIST_LOADED_KEY_UNVERIFIED
+                } else {
+                    CredentialStatus.KEY_ACCEPTED
                 }
                 AuthTestResult(
-                    status = CredentialStatus.KEY_ACCEPTED,
+                    status = status,
                     models = models,
-                    note = "Models listed (${models.size}). Run generation test to verify inference."
+                    note = note
                 )
             },
             onFailure = { err ->
                 val norm = (err as? ApiFailureException)?.error ?: ErrorNormalizer.fromException(err)
-                val status = when (norm.kind) {
-                    ApiErrorKind.UNAUTHORIZED_401 -> CredentialStatus.REJECTED
-                    ApiErrorKind.FORBIDDEN_403 -> CredentialStatus.ACCESS_DENIED
-                    else -> CredentialStatus.UNVERIFIED
-                }
-                AuthTestResult(status = status, error = norm)
+                AuthTestResult(status = statusForError(norm), error = norm)
             }
         )
+    }
+
+    private fun verifyOpenRouterKey(
+        baseUrl: String,
+        apiKey: String,
+        models: List<DiscoveredModel>
+    ): AuthTestResult {
+        val req = Request.Builder()
+            .url("$baseUrl/auth/key")
+            .header("Authorization", "Bearer $apiKey")
+            .header("Accept", "application/json")
+            .header("X-Title", "ARSU Mind")
+            .get()
+            .build()
+        return try {
+            client.newCall(req).execute().use { resp ->
+                val body = resp.body?.string().orEmpty()
+                if (resp.isSuccessful) {
+                    val keyInfoNote = parseOpenRouterKeyInfo(body)
+                    AuthTestResult(
+                        status = CredentialStatus.KEY_ACCEPTED,
+                        models = models,
+                        note = buildString {
+                            append("Key accepted via OpenRouter /auth/key · ${models.size} models")
+                            if (keyInfoNote.isNotBlank()) append(" · $keyInfoNote")
+                        }
+                    )
+                } else {
+                    val norm = ErrorNormalizer.fromHttpStatus(resp.code, body, resp.headers)
+                    val note = when (resp.code) {
+                        401 -> "Model list is public (${models.size}), but OpenRouter rejected this API key."
+                        403 -> "Access denied by OpenRouter /auth/key."
+                        429 -> "Rate limited by OpenRouter while verifying key."
+                        in 500..599 -> "OpenRouter server error while verifying key (${resp.code})."
+                        else -> "Model list loaded (${models.size}), key unverified (HTTP ${resp.code})."
+                    }
+                    AuthTestResult(
+                        status = statusForError(norm, defaultForUnknown = CredentialStatus.LIST_LOADED_KEY_UNVERIFIED),
+                        models = models,
+                        error = norm,
+                        note = note
+                    )
+                }
+            }
+        } catch (e: Exception) {
+            val norm = ErrorNormalizer.fromException(e)
+            AuthTestResult(
+                status = statusForError(norm, defaultForUnknown = CredentialStatus.LIST_LOADED_KEY_UNVERIFIED),
+                models = models,
+                error = norm,
+                note = "Model list loaded (${models.size}), but /auth/key failed: ${norm.safeMessage}"
+            )
+        }
+    }
+
+    private fun parseOpenRouterKeyInfo(body: String): String {
+        if (body.isBlank()) return ""
+        return runCatching {
+            val data = json.parseToJsonElement(body).jsonObject["data"]?.jsonObject ?: return ""
+            val parts = mutableListOf<String>()
+            data["is_free_tier"]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull()?.let { free ->
+                parts.add(if (free) "free tier" else "paid tier enabled")
+            }
+            val remaining = data["limit_remaining"]?.jsonPrimitive?.doubleOrNull
+            if (remaining != null) {
+                parts.add("remaining: ${"%.4f".format(remaining)}")
+            }
+            parts.joinToString(", ")
+        }.getOrDefault("")
+    }
+
+    private fun statusForError(
+        norm: NormalizedApiError,
+        defaultForUnknown: CredentialStatus = CredentialStatus.UNVERIFIED
+    ): CredentialStatus = when (norm.kind) {
+        ApiErrorKind.UNAUTHORIZED_401 -> CredentialStatus.REJECTED
+        ApiErrorKind.FORBIDDEN_403 -> CredentialStatus.ACCESS_DENIED
+        ApiErrorKind.RATE_LIMITED_429 -> CredentialStatus.RATE_LIMITED
+        ApiErrorKind.OFFLINE, ApiErrorKind.TIMEOUT -> CredentialStatus.NETWORK_ERROR
+        ApiErrorKind.SERVER_5XX -> CredentialStatus.SERVER_ERROR
+        else -> defaultForUnknown
     }
 
     override suspend fun listModels(
@@ -174,21 +236,40 @@ class OpenAiCompatibleAdapter(
 
                     val pricingObj = obj["pricing"]?.jsonObject
                     val hint = pricingObj?.let { p ->
+                        val extraKeys = listOf(
+                            "image", "image_output", "image_token",
+                            "audio", "audio_output", "input_audio_cache",
+                            "request", "web_search", "internal_reasoning",
+                            "input_cache_read", "input_cache_write", "input_cache_write_1h"
+                        )
+                        val promptP = p["prompt"]?.jsonPrimitive?.contentOrNull?.toDoubleOrNull()
+                            ?: p["prompt"]?.jsonPrimitive?.doubleOrNull
+                        val completionP = p["completion"]?.jsonPrimitive?.contentOrNull?.toDoubleOrNull()
+                            ?: p["completion"]?.jsonPrimitive?.doubleOrNull
+                        val extraVals = extraKeys.mapNotNull { k ->
+                            val prim = p[k]?.jsonPrimitive
+                            prim?.contentOrNull?.toDoubleOrNull() ?: prim?.doubleOrNull
+                        }
+                        val hasNegative = (promptP != null && promptP < 0.0) ||
+                            (completionP != null && completionP < 0.0) ||
+                            extraVals.any { it < 0.0 }
+                        val hasExtras = extraVals.any { it > 0.0 }
                         CostHint(
-                            promptPricePerToken = p["prompt"]?.jsonPrimitive?.contentOrNull?.toDoubleOrNull()
-                                ?: p["prompt"]?.jsonPrimitive?.doubleOrNull,
-                            completionPricePerToken = p["completion"]?.jsonPrimitive?.contentOrNull?.toDoubleOrNull()
-                                ?: p["completion"]?.jsonPrimitive?.doubleOrNull,
+                            promptPricePerToken = promptP,
+                            completionPricePerToken = completionP,
                             imagePrice = p["image"]?.jsonPrimitive?.contentOrNull?.toDoubleOrNull()
                                 ?: p["image"]?.jsonPrimitive?.doubleOrNull,
                             requestPrice = p["request"]?.jsonPrimitive?.contentOrNull?.toDoubleOrNull()
                                 ?: p["request"]?.jsonPrimitive?.doubleOrNull,
+                            hasPaidExtras = hasExtras,
+                            hasNegativePrice = hasNegative,
                             source = "provider_models_api"
                         )
                     }
-                    // OpenRouter architecture.modality can indicate vision support
+                    // Only check INPUT side of architecture.modality (e.g. "text+image->text"), NOT output side ("text->text+image")!
                     val modality = obj["architecture"]?.jsonObject?.get("modality")?.jsonPrimitive?.contentOrNull.orEmpty()
-                    val finalCaps = if (modality.contains("image", ignoreCase = true)) {
+                    val inputModality = modality.substringBefore("->")
+                    val finalCaps = if (inputModality.contains("image", ignoreCase = true)) {
                         caps.copy(supportsVision = true)
                     } else {
                         caps
@@ -251,26 +332,33 @@ class OpenAiCompatibleAdapter(
                 val hasZeroPrices = rawPricingHint != null &&
                     rawPricingHint.promptPricePerToken == 0.0 &&
                     rawPricingHint.completionPricePerToken == 0.0
-                val extraCharge = (rawPricingHint?.imagePrice ?: 0.0) > 0.0 ||
+                val extraCharge = (rawPricingHint?.hasPaidExtras == true) ||
+                    (rawPricingHint?.imagePrice ?: 0.0) > 0.0 ||
                     (rawPricingHint?.requestPrice ?: 0.0) > 0.0
                 when {
+                    rawPricingHint?.hasNegativePrice == true -> ProviderCostClassification(
+                        CostStatus.UNKNOWN,
+                        hardStopVerified = false,
+                        hasPaidExtrasRisk = true,
+                        notes = "Dynamic/variable pricing reported by OpenRouter (-1). Blocked under Strict Free."
+                    )
                     extraCharge -> ProviderCostClassification(
                         CostStatus.PAID,
                         hardStopVerified = false,
                         hasPaidExtrasRisk = true,
-                        notes = "OpenRouter reports non-zero image/request charges."
-                    )
-                    isFreeSuffix && (rawPricingHint == null || hasZeroPrices) -> ProviderCostClassification(
-                        CostStatus.VERIFIED_FREE,
-                        hardStopVerified = true,
-                        hasPaidExtrasRisk = false,
-                        notes = "Explicit OpenRouter free ID/router. Downstream routing disclosure applies."
+                        notes = "OpenRouter reports non-zero extra feature charges (request/image/audio/search/reasoning/cache)."
                     )
                     hasZeroPrices -> ProviderCostClassification(
                         CostStatus.VERIFIED_FREE,
                         hardStopVerified = true,
                         hasPaidExtrasRisk = false,
-                        notes = "Zero prompt and completion pricing reported by OpenRouter."
+                        notes = "Zero prompt, completion, and extra pricing reported by OpenRouter."
+                    )
+                    isFreeSuffix && rawPricingHint == null -> ProviderCostClassification(
+                        CostStatus.VERIFIED_FREE,
+                        hardStopVerified = true,
+                        hasPaidExtrasRisk = false,
+                        notes = "Explicit OpenRouter free ID/router. Downstream routing disclosure applies."
                     )
                     rawPricingHint != null && ((rawPricingHint.promptPricePerToken ?: 0.0) > 0.0 || (rawPricingHint.completionPricePerToken ?: 0.0) > 0.0) -> ProviderCostClassification(
                         CostStatus.PAID,
@@ -375,11 +463,13 @@ class OpenAiCompatibleAdapter(
         var firstTokenAt: Long? = null
         var finishReason = "stop"
         var sawDone = false
+        var emittedFailure = false
 
         try {
             call.execute().use { resp ->
                 if (!resp.isSuccessful) {
                     val snippet = runCatching { resp.body?.string()?.take(2048) }.getOrNull()
+                    emittedFailure = true
                     trySend(StreamEvent.Failure(ErrorNormalizer.fromHttpStatus(resp.code, snippet, resp.headers)))
                     return@use
                 }
@@ -393,6 +483,7 @@ class OpenAiCompatibleAdapter(
 
                 val input = resp.body?.byteStream()
                 if (input == null) {
+                    emittedFailure = true
                     trySend(StreamEvent.Failure(NormalizedApiError(ApiErrorKind.INCOMPLETE_STREAM, safeMessage = "Empty response body.")))
                     return@use
                 }
@@ -417,6 +508,7 @@ class OpenAiCompatibleAdapter(
                             } else {
                                 errElem.jsonPrimitive.contentOrNull
                             }
+                            emittedFailure = true
                             trySend(
                                 StreamEvent.Failure(
                                     NormalizedApiError(ApiErrorKind.SERVER_5XX, safeMessage = msg ?: "Stream error")
@@ -429,6 +521,7 @@ class OpenAiCompatibleAdapter(
                             choice["finish_reason"]?.jsonPrimitive?.contentOrNull?.let { fr ->
                                 if (fr != "null" && fr.isNotBlank()) finishReason = fr
                                 if (fr == "content_filter") {
+                                    emittedFailure = true
                                     trySend(
                                         StreamEvent.Failure(
                                             NormalizedApiError(
@@ -454,7 +547,8 @@ class OpenAiCompatibleAdapter(
                         true
                     },
                     onIncompleteEof = {
-                        if (!sawDone && !call.isCanceled()) {
+                        if (!sawDone && !emittedFailure && !call.isCanceled()) {
+                            emittedFailure = true
                             trySend(
                                 StreamEvent.Failure(
                                     NormalizedApiError(
@@ -467,7 +561,7 @@ class OpenAiCompatibleAdapter(
                     }
                 )
 
-                if (!call.isCanceled()) {
+                if (!call.isCanceled() && !emittedFailure) {
                     val now = System.currentTimeMillis()
                     trySend(
                         StreamEvent.Finish(

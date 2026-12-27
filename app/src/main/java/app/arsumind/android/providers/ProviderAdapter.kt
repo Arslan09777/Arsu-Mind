@@ -87,6 +87,8 @@ data class CostHint(
     val completionPricePerToken: Double? = null,
     val imagePrice: Double? = null,
     val requestPrice: Double? = null,
+    val hasPaidExtras: Boolean = false,
+    val hasNegativePrice: Boolean = false,
     val source: String = "provider_metadata"
 )
 

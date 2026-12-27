@@ -3,7 +3,6 @@ package app.arsumind.android.feature.keys
 import android.content.Intent
 import android.net.Uri
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -23,6 +22,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
@@ -41,60 +41,90 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import app.arsumind.android.app.AppContainer
+import app.arsumind.android.core.design.AppStrings
+import app.arsumind.android.core.design.ArsuColors
+import app.arsumind.android.core.design.ArsuSecondaryButton
 import app.arsumind.android.core.design.ArsuSpacing
 import app.arsumind.android.core.design.ArsuTheme
 import app.arsumind.android.core.design.ArsuType
 import app.arsumind.android.core.design.ProviderAvatar
-import app.arsumind.android.core.security.HostValidationResult
-import app.arsumind.android.core.security.HostValidator
 import app.arsumind.android.data.CredentialEntity
-import app.arsumind.android.data.ProviderEntity
-import app.arsumind.android.domain.ConsentScope
 import app.arsumind.android.domain.CredentialStatus
 import app.arsumind.android.domain.ProviderType
-import kotlinx.coroutines.launch
 import java.text.DateFormat
 import java.util.Date
 
 @Composable
+fun keyTestBadgeLabel(badge: KeyTestBadge, s: AppStrings): String = when (badge) {
+    KeyTestBadge.NOT_TESTED -> s.testStatusNotTested
+    KeyTestBadge.TESTING -> s.testStatusTesting
+    KeyTestBadge.VALID -> s.testStatusValid
+    KeyTestBadge.INVALID -> s.testStatusInvalid
+    KeyTestBadge.ACCESS_DENIED -> s.accessDenied
+    KeyTestBadge.RATE_LIMITED -> s.testStatusRateLimited
+    KeyTestBadge.NETWORK_ERROR -> s.testStatusNetworkError
+    KeyTestBadge.SERVER_ERROR -> s.testStatusServerError
+    KeyTestBadge.AUTH_UNVERIFIED -> s.testStatusAuthUnverified
+}
+
+fun keyTestBadgeColor(badge: KeyTestBadge, colors: ArsuColors): Color = when (badge) {
+    KeyTestBadge.VALID -> colors.freeSuccess
+    KeyTestBadge.TESTING -> colors.cyanFocus
+    KeyTestBadge.NOT_TESTED, KeyTestBadge.AUTH_UNVERIFIED, KeyTestBadge.RATE_LIMITED -> colors.limitedWarning
+    KeyTestBadge.INVALID, KeyTestBadge.ACCESS_DENIED, KeyTestBadge.NETWORK_ERROR, KeyTestBadge.SERVER_ERROR -> colors.errorBlocked
+}
+
+@Composable
 fun ApiKeysScreen(
     container: AppContainer,
+    viewModel: ApiKeysViewModel,
     onBack: () -> Unit
 ) {
     val repo = container.repository
     val colors = ArsuTheme.colors
     val s = ArsuTheme.strings
     val context = LocalContext.current
-    val scope = rememberCoroutineScope()
+    val snackbar = remember { SnackbarHostState() }
 
+    val uiState by viewModel.uiState.collectAsState()
     val credentials by (repo?.credentials?.collectAsState(initial = emptyList()) ?: remember { mutableStateOf(emptyList()) })
     val providers by (repo?.providers?.collectAsState(initial = emptyList()) ?: remember { mutableStateOf(emptyList()) })
     val provMap = remember(providers) { providers.associateBy { it.id } }
 
-    var testingCredId by remember { mutableStateOf<String?>(null) }
-    var editingCred by remember { mutableStateOf<Pair<ProviderEntity?, CredentialEntity?>?>(null) }
     var deletingCred by remember { mutableStateOf<CredentialEntity?>(null) }
+
+    LaunchedEffect(uiState.toastMessage) {
+        uiState.toastMessage?.let {
+            snackbar.showSnackbar(it)
+            viewModel.clearToast()
+        }
+    }
 
     Scaffold(
         containerColor = colors.canvas,
+        snackbarHost = { SnackbarHost(snackbar) },
         topBar = {
             Row(
                 modifier = Modifier
@@ -112,7 +142,7 @@ fun ApiKeysScreen(
         },
         floatingActionButton = {
             FloatingActionButton(
-                onClick = { editingCred = null to null },
+                onClick = { viewModel.openAddEditor() },
                 containerColor = colors.primary,
                 contentColor = colors.onPrimary,
                 modifier = Modifier.navigationBarsPadding()
@@ -142,11 +172,16 @@ fun ApiKeysScreen(
                     items(credentials, key = { it.id }) { cred ->
                         val prov = provMap[cred.providerId]
                         val type = prov?.let { ProviderType.fromId(it.adapterType) } ?: ProviderType.CUSTOM
-                        val statusColor = when (cred.status) {
-                            CredentialStatus.KEY_ACCEPTED.name, CredentialStatus.GENERATION_VERIFIED.name -> colors.freeSuccess
-                            CredentialStatus.LIST_LOADED_KEY_UNVERIFIED.name, CredentialStatus.UNVERIFIED.name -> colors.limitedWarning
-                            else -> colors.errorBlocked
+                        val isTesting = cred.id in uiState.testingCredentialIds
+                        val feedback = uiState.cardTestFeedback[cred.id]
+                        val badge = when {
+                            isTesting -> KeyTestBadge.TESTING
+                            feedback != null -> feedback.first
+                            else -> runCatching { CredentialStatus.valueOf(cred.status).toTestBadge() }
+                                .getOrDefault(KeyTestBadge.NOT_TESTED)
                         }
+                        val statusColor = keyTestBadgeColor(badge, colors)
+                        val note = if (feedback != null && feedback.second.isNotBlank()) feedback.second else cred.lastTestNote
 
                         Surface(
                             modifier = Modifier.fillMaxWidth(),
@@ -175,16 +210,18 @@ fun ApiKeysScreen(
                                     Switch(
                                         checked = cred.enabled,
                                         onCheckedChange = { enabled ->
-                                            scope.launch {
-                                                repo?.db?.credentialDao()?.upsert(cred.copy(enabled = enabled))
-                                            }
+                                            viewModel.setCredentialEnabled(cred.id, enabled)
                                         }
                                     )
                                 }
 
-                                Text(cred.status.replace('_', ' '), style = ArsuType.metadata, color = statusColor)
-                                if (cred.lastTestNote.isNotBlank()) {
-                                    Text(cred.lastTestNote, style = ArsuType.metadata, color = colors.secondaryText)
+                                Text(
+                                    text = keyTestBadgeLabel(badge, s),
+                                    style = ArsuType.metadata,
+                                    color = statusColor
+                                )
+                                if (note.isNotBlank()) {
+                                    Text(note, style = ArsuType.metadata, color = colors.secondaryText)
                                 }
                                 cred.lastTestedMillis?.let { ts ->
                                     Text(
@@ -200,24 +237,20 @@ fun ApiKeysScreen(
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     TextButton(
-                                        enabled = testingCredId == null,
-                                        onClick = {
-                                            testingCredId = cred.id
-                                            scope.launch {
-                                                repo?.testAndSyncModels(cred.id)
-                                                testingCredId = null
-                                            }
-                                        }
+                                        enabled = !isTesting,
+                                        onClick = { viewModel.testSavedCredential(cred.id) }
                                     ) {
-                                        if (testingCredId == cred.id) {
+                                        if (isTesting) {
                                             CircularProgressIndicator(modifier = Modifier.size(16.dp), color = colors.cyanFocus, strokeWidth = 2.dp)
+                                            Spacer(Modifier.width(6.dp))
+                                            Text(s.testStatusTesting)
                                         } else {
                                             Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
                                             Spacer(Modifier.width(4.dp))
                                             Text(s.actionTest)
                                         }
                                     }
-                                    IconButton(onClick = { editingCred = prov to cred }) {
+                                    IconButton(onClick = { viewModel.openEditEditor(prov, cred) }) {
                                         Icon(Icons.Rounded.Edit, contentDescription = s.actionEdit, tint = colors.secondaryText)
                                     }
                                     if (type.revokeKeyUrl.isNotBlank()) {
@@ -242,12 +275,16 @@ fun ApiKeysScreen(
         }
     }
 
-    editingCred?.let { (prov, cred) ->
+    if (uiState.isEditorOpen) {
         AddEditKeyDialog(
-            container = container,
-            existingProvider = prov,
-            existingCredential = cred,
-            onDismiss = { editingCred = null }
+            draft = uiState.editorDraft,
+            isTesting = uiState.isEditorTesting,
+            isSaving = uiState.isEditorSaving,
+            saveError = uiState.editorSaveError,
+            onUpdate = viewModel::updateEditorDraft,
+            onTest = viewModel::testEditorConnection,
+            onSave = viewModel::saveEditorKey,
+            onDismiss = viewModel::dismissEditor
         )
     }
 
@@ -261,7 +298,7 @@ fun ApiKeysScreen(
                 TextButton(onClick = {
                     val target = cred.id
                     deletingCred = null
-                    scope.launch { repo?.deleteCredentialKeepChats(target) }
+                    viewModel.deleteCredentialKeepChats(target)
                 }) {
                     Text(s.delete, color = colors.errorBlocked)
                 }
@@ -277,38 +314,29 @@ fun ApiKeysScreen(
 
 @Composable
 private fun AddEditKeyDialog(
-    container: AppContainer,
-    existingProvider: ProviderEntity?,
-    existingCredential: CredentialEntity?,
+    draft: ProviderFormDraft,
+    isTesting: Boolean,
+    isSaving: Boolean,
+    saveError: String?,
+    onUpdate: ((ProviderFormDraft) -> ProviderFormDraft) -> Unit,
+    onTest: () -> Unit,
+    onSave: () -> Unit,
     onDismiss: () -> Unit
 ) {
     val colors = ArsuTheme.colors
     val s = ArsuTheme.strings
-    val scope = rememberCoroutineScope()
-
-    var type by remember {
-        mutableStateOf(existingProvider?.let { ProviderType.fromId(it.adapterType) } ?: ProviderType.OPENROUTER)
-    }
-    var baseUrl by remember { mutableStateOf(existingProvider?.baseUrl ?: type.defaultBaseUrl) }
-    var alias by remember { mutableStateOf(existingCredential?.alias.orEmpty()) }
-    var apiKey by remember { mutableStateOf("") }
-    var reveal by remember { mutableStateOf(false) }
-    var allowInAuto by remember { mutableStateOf(existingProvider?.allowInAuto ?: false) }
-    var allowText by remember { mutableStateOf(existingProvider?.allowText ?: true) }
-    var allowContext by remember { mutableStateOf(existingProvider?.allowContext ?: true) }
-    var allowImages by remember { mutableStateOf(existingProvider?.allowImages ?: false) }
-    var error by remember { mutableStateOf<String?>(null) }
+    val isEditing = draft.existingCredentialId != null
 
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = colors.raisedSheet,
-        title = { Text(if (existingCredential == null) s.addApiKey else s.actionEdit, color = colors.primaryText) },
+        title = { Text(if (!isEditing) s.addApiKey else s.actionEdit, color = colors.primaryText) },
         text = {
             Column(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                if (existingCredential == null) {
+                if (!isEditing) {
                     ProviderType.realProviders.chunked(2).forEach { pair ->
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
                             pair.forEach { p ->
@@ -316,12 +344,11 @@ private fun AddEditKeyDialog(
                                     modifier = Modifier
                                         .weight(1f)
                                         .clickable {
-                                            type = p
-                                            baseUrl = p.defaultBaseUrl
+                                            onUpdate { d -> d.copy(type = p, baseUrl = p.defaultBaseUrl) }
                                         },
                                     shape = RoundedCornerShape(10.dp),
-                                    color = if (type == p) colors.userBubble else colors.surface,
-                                    border = BorderStroke(1.dp, if (type == p) colors.cyanFocus else colors.divider)
+                                    color = if (draft.type == p) colors.userBubble else colors.surface,
+                                    border = BorderStroke(1.dp, if (draft.type == p) colors.cyanFocus else colors.divider)
                                 ) {
                                     Text(p.displayName, style = ArsuType.metadata, color = colors.primaryText, modifier = Modifier.padding(8.dp))
                                 }
@@ -330,89 +357,99 @@ private fun AddEditKeyDialog(
                         }
                     }
                 }
-                if (type.isCustom) {
+                if (draft.type.isCustom) {
                     OutlinedTextField(
-                        value = baseUrl,
-                        onValueChange = { baseUrl = it; error = null },
+                        value = draft.baseUrl,
+                        onValueChange = { url -> onUpdate { it.copy(baseUrl = url) } },
                         label = { Text(s.customBaseUrlLabel) },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
-                    if (existingCredential != null) {
+                    if (draft.isHostChanged) {
                         Text(s.customHostChangedNote, style = ArsuType.metadata, color = colors.limitedWarning)
                     }
                 }
                 OutlinedTextField(
-                    value = alias,
-                    onValueChange = { alias = it },
+                    value = draft.alias,
+                    onValueChange = { v -> onUpdate { it.copy(alias = v) } },
                     label = { Text(s.keyNicknameLabel) },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
                 OutlinedTextField(
-                    value = apiKey,
-                    onValueChange = { apiKey = it; error = null },
+                    value = draft.apiKeyInput,
+                    onValueChange = { v -> onUpdate { it.copy(apiKeyInput = v) } },
                     label = { Text(s.keyFieldLabel) },
-                    placeholder = { Text(if (existingCredential != null) "Leave blank to keep current" else "") },
+                    placeholder = {
+                        Text(
+                            if (isEditing && draft.existingMaskedLastFour.isNotBlank()) {
+                                "${draft.existingMaskedLastFour} (blank keeps current)"
+                            } else ""
+                        )
+                    },
                     singleLine = true,
-                    visualTransformation = if (reveal) VisualTransformation.None else PasswordVisualTransformation(),
+                    visualTransformation = if (draft.revealKey) VisualTransformation.None else PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
                     trailingIcon = {
-                        IconButton(onClick = { reveal = !reveal }) {
-                            Icon(if (reveal) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility, contentDescription = null)
+                        IconButton(onClick = { onUpdate { it.copy(revealKey = !it.revealKey) } }) {
+                            Icon(
+                                if (draft.revealKey) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                contentDescription = if (draft.revealKey) s.hideKey else s.showKey
+                            )
                         }
                     },
                     modifier = Modifier.fillMaxWidth()
                 )
+
+                // Separate Test Connection button INSIDE dialog (tests in-memory only — NEVER deletes or overwrites saved key!)
+                ArsuSecondaryButton(
+                    text = if (isTesting) s.testStatusTesting else s.testConnection,
+                    enabled = !isTesting && !isSaving && (draft.apiKeyInput.isNotBlank() || (isEditing && !draft.isHostChanged)),
+                    onClick = onTest,
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                if (draft.testBadge != KeyTestBadge.NOT_TESTED || draft.testMessage.isNotBlank()) {
+                    val badgeColor = keyTestBadgeColor(draft.testBadge, colors)
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(10.dp),
+                        color = badgeColor.copy(alpha = 0.14f),
+                        border = BorderStroke(1.dp, badgeColor.copy(alpha = 0.4f))
+                    ) {
+                        Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(keyTestBadgeLabel(draft.testBadge, s), style = ArsuType.metadata, color = badgeColor)
+                            if (draft.testMessage.isNotBlank()) {
+                                Text(draft.testMessage, style = ArsuType.metadata, color = colors.primaryText)
+                            }
+                        }
+                    }
+                }
+
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Checkbox(checked = allowInAuto, onCheckedChange = { allowInAuto = it })
+                    Checkbox(checked = draft.allowInAuto, onCheckedChange = { c -> onUpdate { it.copy(allowInAuto = c) } })
                     Text(s.consentAutoAllow, style = ArsuType.metadata, color = colors.primaryText)
                 }
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Checkbox(checked = allowText, onCheckedChange = { allowText = it })
+                    Checkbox(checked = draft.allowText, onCheckedChange = { c -> onUpdate { it.copy(allowText = c) } })
                     Text(s.consentText, style = ArsuType.metadata, color = colors.primaryText)
                 }
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Checkbox(checked = allowContext, onCheckedChange = { allowContext = it })
+                    Checkbox(checked = draft.allowContext, onCheckedChange = { c -> onUpdate { it.copy(allowContext = c) } })
                     Text(s.consentContext, style = ArsuType.metadata, color = colors.primaryText)
                 }
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Checkbox(checked = allowImages, onCheckedChange = { allowImages = it })
+                    Checkbox(checked = draft.allowImages, onCheckedChange = { c -> onUpdate { it.copy(allowImages = c) } })
                     Text(s.consentImages, style = ArsuType.metadata, color = colors.primaryText)
                 }
-                error?.let {
-                    Text(it, style = ArsuType.metadata, color = colors.errorBlocked)
+                (draft.validationError ?: saveError)?.let { msg ->
+                    Text(msg, style = ArsuType.metadata, color = colors.errorBlocked)
                 }
             }
         },
         confirmButton = {
-            TextButton(onClick = {
-                val url = if (type.isCustom) baseUrl else type.defaultBaseUrl
-                if (type.isCustom) {
-                    val v = HostValidator.validateHttpsBaseUrl(url)
-                    if (v is HostValidationResult.Invalid) {
-                        error = v.reason
-                        return@TextButton
-                    }
-                }
-                if (existingCredential == null && apiKey.isBlank()) {
-                    error = "API key required"
-                    return@TextButton
-                }
-                scope.launch {
-                    container.repository?.saveProviderAndKey(
-                        type = type,
-                        displayName = type.displayName,
-                        baseUrl = url,
-                        apiKey = apiKey,
-                        alias = alias,
-                        consent = ConsentScope(allowInAuto, allowText, allowContext, allowImages),
-                        existingProviderId = existingProvider?.id,
-                        existingCredentialId = existingCredential?.id
-                    )
-                    onDismiss()
-                }
-            }) {
-                Text(s.save, color = colors.cyanFocus)
+            TextButton(enabled = !isSaving, onClick = onSave) {
+                Text(s.saveApiKey, color = colors.cyanFocus)
             }
         },
         dismissButton = {

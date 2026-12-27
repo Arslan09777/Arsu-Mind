@@ -101,6 +101,7 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
     private var activeStreamJob: Job? = null
     private var currentAttemptId: String? = null
     private var currentTurnId: String? = null
+    private var chatLoadSeq: Long = 0L
     private var stoppedByUser = false
 
     // Temporary chat messages stay strictly in RAM — never persisted to SQLCipher or Trash!
@@ -278,10 +279,12 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
         chatObserveJob?.cancel()
         attachObserveJob?.cancel()
         clearTempState()
+        val seq = ++chatLoadSeq
 
         viewModelScope.launch {
             val chat = database.chatDao().getChat(chatId) ?: return@launch
             val cands = repo.getRouteCandidatesSnapshot()
+            if (seq != chatLoadSeq) return@launch
             val pinned = if (chat.mode == ChatMode.MANUAL.name && chat.pinnedModelId != null) {
                 cands.firstOrNull {
                     it.providerId == chat.pinnedProviderId && it.modelId == chat.pinnedModelId
@@ -300,16 +303,16 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
                     isOfflineDemo = false
                 )
             }
-        }
 
-        chatObserveJob = viewModelScope.launch {
-            database.messageDao().observeActiveMessages(chatId).collect { msgs ->
-                _uiState.update { it.copy(messages = msgs) }
+            chatObserveJob = viewModelScope.launch {
+                database.messageDao().observeActiveMessages(chatId).collect { msgs ->
+                    if (seq == chatLoadSeq) _uiState.update { it.copy(messages = msgs) }
+                }
             }
-        }
-        attachObserveJob = viewModelScope.launch {
-            database.attachmentDao().observeForChat(chatId).collect { atts ->
-                _uiState.update { it.copy(attachmentsByMessage = atts.groupBy { a -> a.messageId }) }
+            attachObserveJob = viewModelScope.launch {
+                database.attachmentDao().observeForChat(chatId).collect { atts ->
+                    if (seq == chatLoadSeq) _uiState.update { it.copy(attachmentsByMessage = atts.groupBy { a -> a.messageId }) }
+                }
             }
         }
     }
@@ -397,8 +400,39 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
         if (clean.isEmpty()) return
         val state = _uiState.value
         val chatId = state.chatId ?: return
+        if (state.isStreaming) return
         viewModelScope.launch {
-            // Preserve previous branch safely by marking downstream messages inactive instead of deleting!
+            // Check route availability BEFORE deactivating the existing branch so blocked edits never hide history!
+            if (!state.isOfflineDemo) {
+                val allCandidates = repo?.getRouteCandidatesSnapshot().orEmpty()
+                val isAuto = state.pinnedCandidate == null
+                val gateCtx = GateRequestContext(
+                    strictFreeEnabled = container.strictFreeEnabled.value,
+                    isAutoMode = isAuto,
+                    includesContextHistory = true,
+                    hasAttachments = false
+                )
+                val canProceed = if (isAuto) {
+                    SmartAutoRouter.rank(
+                        allCandidates, clean, false, ContextBudgeter.estimateTokens(clean), null, emptySet(), gateCtx
+                    ).isNotEmpty()
+                } else {
+                    val pinned = state.pinnedCandidate!!
+                    val fresh = allCandidates.firstOrNull {
+                        it.providerId == pinned.providerId && it.credentialId == pinned.credentialId && it.modelId == pinned.modelId
+                    } ?: pinned
+                    CostPolicyGate.evaluate(fresh, gateCtx) is GateDecision.Allow
+                }
+                if (!canProceed) {
+                    _uiState.update {
+                        it.copy(
+                            turnState = TurnState.BLOCKED,
+                            statusNotice = "No eligible model available for edited message. Existing chat preserved."
+                        )
+                    }
+                    return@launch
+                }
+            }
             if (!state.isTemporary && !state.isOfflineDemo) {
                 repo?.db?.messageDao()?.deactivateBranchFrom(chatId, originalMsg.createdAtMillis)
             } else {
@@ -820,8 +854,21 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
 
                 val err = attemptFailed
                 if (err == null) {
+                    val content = buffer.toString()
+                    if (content.isBlank()) {
+                        lastErrorMsg = "Provider returned an empty response."
+                        assistantMsg = assistantMsg.copy(
+                            content = "",
+                            state = TurnState.INTERRUPTED.name,
+                            errorSummary = lastErrorMsg,
+                            latencyMs = finalLatency,
+                            firstTokenMs = finalFirstToken
+                        )
+                        saveMessage(chatId, assistantMsg, state.isTemporary || state.isOfflineDemo)
+                        break
+                    }
                     assistantMsg = assistantMsg.copy(
-                        content = buffer.toString(),
+                        content = content,
                         state = TurnState.COMPLETE.name,
                         latencyMs = finalLatency,
                         firstTokenMs = finalFirstToken,
@@ -867,6 +914,8 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
                     }
                 }
             }
+
+            if (turnId != currentTurnId) return@launch
 
             if (!succeeded && !stoppedByUser && assistantMsg.state != TurnState.INTERRUPTED.name && assistantMsg.state != TurnState.BLOCKED.name) {
                 assistantMsg = assistantMsg.copy(

@@ -133,11 +133,15 @@ enum class MessageRole {
 @Serializable
 enum class CredentialStatus {
     UNVERIFIED,
+    TESTING,
     LIST_LOADED_KEY_UNVERIFIED,
     KEY_ACCEPTED,
     GENERATION_VERIFIED,
     REJECTED,
     ACCESS_DENIED,
+    RATE_LIMITED,
+    NETWORK_ERROR,
+    SERVER_ERROR,
     DETACHED_HOST_CHANGED
 }
 

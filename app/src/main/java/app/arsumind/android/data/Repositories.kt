@@ -188,6 +188,165 @@ class ArsuRepository(
         return out
     }
 
+    sealed interface SaveKeyResult {
+        data class Saved(val provider: ProviderEntity, val credential: CredentialEntity) : SaveKeyResult
+        data object DuplicateKey : SaveKeyResult
+        data object HostChangedRequiresNewKey : SaveKeyResult
+        data class Error(val message: String) : SaveKeyResult
+    }
+
+    /**
+     * Tests an entered API key strictly IN MEMORY.
+     * NEVER creates, modifies, overwrites, or deletes any saved credential, provider, or Keystore entry!
+     */
+    suspend fun testCandidateConnectionInMemory(
+        type: ProviderType,
+        baseUrl: String,
+        rawApiKey: String,
+        customHeaders: Map<String, String> = emptyMap(),
+        existingProviderId: String? = null
+    ): AuthTestResult = withContext(Dispatchers.IO) {
+        val trimmedKey = rawApiKey.trim()
+        val effectiveUrl = baseUrl.ifBlank { type.defaultBaseUrl }.trimEnd('/')
+        val provId = existingProviderId ?: type.id
+        val adapter = registry.adapterFor(type)
+        val config = AdapterConfig(
+            providerId = provId,
+            providerType = type,
+            baseUrl = effectiveUrl,
+            customHeaders = customHeaders,
+            quotaGroup = "${provId}_test"
+        )
+        try {
+            adapter.testAuth(config, trimmedKey)
+        } catch (e: Exception) {
+            AuthTestResult(
+                status = CredentialStatus.NETWORK_ERROR,
+                error = app.arsumind.android.core.network.ErrorNormalizer.fromException(e),
+                note = LogRedactor.redact(e.message ?: "Connection test failed.")
+            )
+        }
+    }
+
+    suspend fun saveProviderAndKeyResult(
+        type: ProviderType,
+        displayName: String,
+        baseUrl: String,
+        apiKey: String,
+        alias: String,
+        consent: ConsentScope,
+        existingProviderId: String? = null,
+        existingCredentialId: String? = null,
+        testedResult: AuthTestResult? = null
+    ): SaveKeyResult = withContext(Dispatchers.IO) {
+        try {
+            val trimmedKey = apiKey.trim()
+            val cleanUrl = baseUrl.ifBlank { type.defaultBaseUrl }.trimEnd('/')
+            val host = HostValidator.extractHostOrFallback(cleanUrl)
+
+            val existingCred = existingCredentialId?.let { db.credentialDao().getById(it) }
+            // Never allow editing an existing credential to silently point to a different ProviderType!
+            val targetProviderId = when {
+                existingCred != null -> existingCred.providerId
+                existingProviderId != null && !type.isCustom -> type.id
+                existingProviderId != null -> existingProviderId
+                type.isCustom -> "custom_${UUID.randomUUID().toString().take(8)}"
+                else -> type.id
+            }
+
+            // Guard custom host change: require entering the new host's API key BEFORE detaching old secret!
+            val hostChanged = existingCred != null &&
+                existingCred.boundHost.isNotBlank() &&
+                !existingCred.boundHost.equals(host, ignoreCase = true)
+            if (hostChanged && trimmedKey.isEmpty()) {
+                return@withContext SaveKeyResult.HostChangedRequiresNewKey
+            }
+
+            if (existingCred == null && trimmedKey.isEmpty()) {
+                return@withContext SaveKeyResult.Error("API key required.")
+            }
+
+            // Duplicate detection using non-reversible SHA-256 fingerprint (never stores plaintext!).
+            val fingerprint = if (trimmedKey.isNotEmpty()) {
+                KeystoreVault.computeKeyFingerprint(targetProviderId, host, trimmedKey)
+            } else {
+                existingCred?.keyFingerprint.orEmpty()
+            }
+            if (fingerprint.isNotEmpty()) {
+                val dup = db.credentialDao().getForProvider(targetProviderId).firstOrNull {
+                    it.id != existingCred?.id && it.keyFingerprint == fingerprint
+                }
+                if (dup != null) {
+                    return@withContext SaveKeyResult.DuplicateKey
+                }
+            }
+
+            val prevProvider = db.providerDao().getById(targetProviderId)
+            val provider = ProviderEntity(
+                id = targetProviderId,
+                name = displayName.ifBlank { type.displayName },
+                baseUrl = cleanUrl,
+                adapterType = type.id,
+                enabled = prevProvider?.enabled ?: true,
+                allowInAuto = consent.allowInAuto,
+                allowText = consent.allowText,
+                allowContext = consent.allowContext,
+                allowImages = consent.allowImages,
+                customHeadersJson = prevProvider?.customHeadersJson ?: "{}",
+                lastModelsSyncMillis = prevProvider?.lastModelsSyncMillis
+            )
+            db.providerDao().upsert(provider)
+
+            val credId = existingCred?.id ?: "cred_${UUID.randomUUID().toString().take(8)}"
+            val vaultRef = existingCred?.vaultRef ?: "vref_$credId"
+
+            val finalMasked = if (trimmedKey.isNotEmpty()) {
+                vault.storeSecret(vaultRef, trimmedKey)
+                LogRedactor.maskKey(trimmedKey)
+            } else {
+                existingCred?.maskedLastFour.orEmpty()
+            }
+
+            val resolvedStatus = when {
+                testedResult != null && trimmedKey.isNotEmpty() -> testedResult.status.name
+                trimmedKey.isNotEmpty() -> CredentialStatus.UNVERIFIED.name
+                else -> existingCred?.status ?: CredentialStatus.UNVERIFIED.name
+            }
+            val resolvedNote = when {
+                testedResult != null && trimmedKey.isNotEmpty() ->
+                    LogRedactor.redact(testedResult.note.ifBlank { testedResult.error?.safeMessage.orEmpty() })
+                trimmedKey.isNotEmpty() -> ""
+                else -> existingCred?.lastTestNote.orEmpty()
+            }
+            val now = System.currentTimeMillis()
+            val cred = CredentialEntity(
+                id = credId,
+                providerId = targetProviderId,
+                alias = alias.trim().ifBlank { "${provider.name} key" },
+                maskedLastFour = finalMasked,
+                vaultRef = vaultRef,
+                quotaGroup = existingCred?.quotaGroup ?: "${targetProviderId}_default",
+                enabled = existingCred?.enabled ?: true,
+                status = resolvedStatus,
+                lastTestedMillis = if (testedResult != null && trimmedKey.isNotEmpty()) now else existingCred?.lastTestedMillis,
+                lastTestNote = resolvedNote,
+                boundHost = host,
+                keyFingerprint = fingerprint
+            )
+            db.credentialDao().upsert(cred)
+
+            if (testedResult != null && testedResult.models.isNotEmpty()) {
+                persistDiscoveredModels(provider, testedResult.models, now)
+            }
+
+            SaveKeyResult.Saved(provider, cred)
+        } catch (e: Exception) {
+            val safe = LogRedactor.redact(e.message ?: e.javaClass.simpleName)
+            logDiagnostic("keys", "Save API key failed: $safe")
+            SaveKeyResult.Error("Could not save encrypted key: $safe")
+        }
+    }
+
     suspend fun saveProviderAndKey(
         type: ProviderType,
         displayName: String,
@@ -197,64 +356,15 @@ class ArsuRepository(
         consent: ConsentScope,
         existingProviderId: String? = null,
         existingCredentialId: String? = null
-    ): Pair<ProviderEntity, CredentialEntity> = withContext(Dispatchers.IO) {
-        val providerId = existingProviderId ?: if (type.isCustom) "custom_${UUID.randomUUID().toString().take(8)}" else type.id
-        val cleanUrl = baseUrl.ifBlank { type.defaultBaseUrl }.trimEnd('/')
-        val host = HostValidator.extractHostOrFallback(cleanUrl)
-
-        val prevProvider = db.providerDao().getById(providerId)
-        val provider = ProviderEntity(
-            id = providerId,
-            name = displayName.ifBlank { type.displayName },
-            baseUrl = cleanUrl,
-            adapterType = type.id,
-            enabled = prevProvider?.enabled ?: true,
-            allowInAuto = consent.allowInAuto,
-            allowText = consent.allowText,
-            allowContext = consent.allowContext,
-            allowImages = consent.allowImages,
-            customHeadersJson = prevProvider?.customHeadersJson ?: "{}",
-            lastModelsSyncMillis = prevProvider?.lastModelsSyncMillis
-        )
-        db.providerDao().upsert(provider)
-
-        val credId = existingCredentialId ?: "cred_${UUID.randomUUID().toString().take(8)}"
-        val existingCred = db.credentialDao().getById(credId)
-
-        // Detach old secret if custom host changed!
-        val hostChanged = existingCred != null && existingCred.boundHost.isNotBlank() && existingCred.boundHost != host
-        val vaultRef = existingCred?.vaultRef ?: "vref_$credId"
-        if (hostChanged) {
-            vault.deleteSecret(vaultRef)
-            logDiagnostic("security", "Custom host changed for ${provider.name}; old secret detached.")
+    ): Pair<ProviderEntity, CredentialEntity> {
+        return when (val res = saveProviderAndKeyResult(
+            type, displayName, baseUrl, apiKey, alias, consent, existingProviderId, existingCredentialId
+        )) {
+            is SaveKeyResult.Saved -> res.provider to res.credential
+            is SaveKeyResult.DuplicateKey -> error("Duplicate API key")
+            is SaveKeyResult.HostChangedRequiresNewKey -> error("Re-enter API key for new host")
+            is SaveKeyResult.Error -> error(res.message)
         }
-
-        val finalMasked = if (apiKey.isNotBlank()) {
-            vault.storeSecret(vaultRef, apiKey.trim())
-            LogRedactor.maskKey(apiKey)
-        } else {
-            existingCred?.maskedLastFour.orEmpty()
-        }
-
-        val cred = CredentialEntity(
-            id = credId,
-            providerId = providerId,
-            alias = alias.ifBlank { "${provider.name} key" },
-            maskedLastFour = if (hostChanged && apiKey.isBlank()) "" else finalMasked,
-            vaultRef = vaultRef,
-            quotaGroup = existingCred?.quotaGroup ?: "${providerId}_default",
-            enabled = existingCred?.enabled ?: true,
-            status = when {
-                hostChanged && apiKey.isBlank() -> CredentialStatus.DETACHED_HOST_CHANGED.name
-                apiKey.isNotBlank() -> CredentialStatus.UNVERIFIED.name
-                else -> existingCred?.status ?: CredentialStatus.UNVERIFIED.name
-            },
-            lastTestedMillis = if (hostChanged && apiKey.isBlank()) null else existingCred?.lastTestedMillis,
-            lastTestNote = if (hostChanged && apiKey.isBlank()) "Host changed — re-enter key" else existingCred?.lastTestNote.orEmpty(),
-            boundHost = host
-        )
-        db.credentialDao().upsert(cred)
-        provider to cred
     }
 
     suspend fun updateProviderConsent(providerId: String, consent: ConsentScope) = withContext(Dispatchers.IO) {
@@ -274,8 +384,23 @@ class ArsuRepository(
             ?: return@withContext AuthTestResult(CredentialStatus.UNVERIFIED, note = "Credential not found.")
         val prov = db.providerDao().getById(cred.providerId)
             ?: return@withContext AuthTestResult(CredentialStatus.UNVERIFIED, note = "Provider not found.")
-        val apiKey = vault.readSecret(cred.vaultRef)
-            ?: return@withContext AuthTestResult(CredentialStatus.DETACHED_HOST_CHANGED, note = "No key stored. Re-enter API key.")
+
+        val apiKey = when (val read = vault.readSecretResult(cred.vaultRef)) {
+            is app.arsumind.android.core.security.VaultReadResult.Found -> read.plaintext
+            is app.arsumind.android.core.security.VaultReadResult.Missing -> {
+                return@withContext AuthTestResult(
+                    CredentialStatus.DETACHED_HOST_CHANGED,
+                    note = "No key stored in vault for this entry. Edit and re-enter API key."
+                )
+            }
+            is app.arsumind.android.core.security.VaultReadResult.DecryptionFailed -> {
+                logDiagnostic("vault", read.reason)
+                return@withContext AuthTestResult(
+                    CredentialStatus.UNVERIFIED,
+                    note = "Saved key could not be decrypted by Android Keystore. Do not overwrite blindly."
+                )
+            }
+        }
 
         val type = ProviderType.fromId(prov.adapterType)
         val adapter = registry.adapterFor(type)
@@ -286,8 +411,17 @@ class ArsuRepository(
             customHeaders = parseHeaders(prov.customHeadersJson),
             quotaGroup = cred.quotaGroup
         )
-        val res = adapter.testAuth(config, apiKey)
+        val res = try {
+            adapter.testAuth(config, apiKey)
+        } catch (e: Exception) {
+            AuthTestResult(
+                status = CredentialStatus.NETWORK_ERROR,
+                error = app.arsumind.android.core.network.ErrorNormalizer.fromException(e),
+                note = LogRedactor.redact(e.message ?: "Connection failed.")
+            )
+        }
         val now = System.currentTimeMillis()
+        // Never clear maskedLastFour, vaultRef, boundHost, or keyFingerprint on test failure!
         db.credentialDao().upsert(
             cred.copy(
                 status = res.status.name,
@@ -297,52 +431,60 @@ class ArsuRepository(
         )
 
         if (res.models.isNotEmpty()) {
-            val evEntities = res.models.map { m ->
-                val e = m.costEvidence
-                CostEvidenceEntity(
-                    id = e.id,
-                    providerId = e.providerId,
-                    modelId = e.modelId,
-                    accountScope = e.accountScope,
-                    route = e.route,
-                    source = e.source,
-                    checkedAtMillis = e.checkedAtMillis,
-                    expiresAtMillis = e.expiresAtMillis,
-                    status = e.status.name,
-                    hardStopVerified = e.hardStopVerified,
-                    hasPaidExtrasRisk = e.hasPaidExtrasRisk,
-                    notes = e.notes
-                )
-            }
-            db.costEvidenceDao().upsertAll(evEntities)
-
-            val prevModels = db.modelDao().getForProvider(prov.id).associateBy { it.modelId }
-            val modelEntities = res.models.map { m ->
-                val prev = prevModels[m.modelId]
-                ModelEntity(
-                    providerId = prov.id,
-                    modelId = m.modelId,
-                    displayName = m.displayName,
-                    supportsText = m.capabilities.supportsText,
-                    supportsVision = m.capabilities.supportsVision,
-                    supportsStreaming = m.capabilities.supportsStreaming,
-                    contextLimit = m.contextLimit,
-                    costEvidenceId = m.costEvidence.id,
-                    isFavorite = prev?.isFavorite ?: false,
-                    isRetired = false,
-                    isManual = prev?.isManual ?: false,
-                    updatedAtMillis = now
-                )
-            }
-            db.modelDao().upsertAll(modelEntities)
-            val activeIds = res.models.map { it.modelId }
-            db.modelDao().markRetiredNotIn(prov.id, activeIds)
-            db.providerDao().upsert(prov.copy(lastModelsSyncMillis = now))
+            persistDiscoveredModels(prov, res.models, now)
             logDiagnostic("models", "Synced ${res.models.size} models for ${prov.name} (${res.status.name}).")
         } else if (res.error != null) {
             logDiagnostic("auth", "${prov.name} check failed: ${res.error.kind} (${res.error.httpCode ?: "-"})")
         }
         res
+    }
+
+    private suspend fun persistDiscoveredModels(
+        prov: ProviderEntity,
+        models: List<app.arsumind.android.providers.DiscoveredModel>,
+        now: Long
+    ) {
+        val evEntities = models.map { m ->
+            val e = m.costEvidence
+            CostEvidenceEntity(
+                id = e.id,
+                providerId = e.providerId,
+                modelId = e.modelId,
+                accountScope = e.accountScope,
+                route = e.route,
+                source = e.source,
+                checkedAtMillis = e.checkedAtMillis,
+                expiresAtMillis = e.expiresAtMillis,
+                status = e.status.name,
+                hardStopVerified = e.hardStopVerified,
+                hasPaidExtrasRisk = e.hasPaidExtrasRisk,
+                notes = e.notes
+            )
+        }
+        db.costEvidenceDao().upsertAll(evEntities)
+
+        val prevModels = db.modelDao().getForProvider(prov.id).associateBy { it.modelId }
+        val modelEntities = models.map { m ->
+            val prev = prevModels[m.modelId]
+            ModelEntity(
+                providerId = prov.id,
+                modelId = m.modelId,
+                displayName = m.displayName,
+                supportsText = m.capabilities.supportsText,
+                supportsVision = m.capabilities.supportsVision,
+                supportsStreaming = m.capabilities.supportsStreaming,
+                contextLimit = m.contextLimit,
+                costEvidenceId = m.costEvidence.id,
+                isFavorite = prev?.isFavorite ?: false,
+                isRetired = false,
+                isManual = prev?.isManual ?: false,
+                updatedAtMillis = now
+            )
+        }
+        db.modelDao().upsertAll(modelEntities)
+        val activeIds = models.map { it.modelId }
+        db.modelDao().markRetiredNotIn(prov.id, activeIds)
+        db.providerDao().upsert(prov.copy(lastModelsSyncMillis = now))
     }
 
     suspend fun addManualModel(

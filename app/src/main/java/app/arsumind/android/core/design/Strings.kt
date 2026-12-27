@@ -192,6 +192,21 @@ data class AppStrings(
     val noKeysEmpty get() = get("no_keys_empty")
     val statusEnabled get() = get("status_enabled")
     val statusDisabled get() = get("status_disabled")
+    val saveApiKey get() = get("save_api_key")
+    val showKey get() = get("show_key")
+    val hideKey get() = get("hide_key")
+    val keyDuplicateError get() = get("key_duplicate_error")
+    val keySavedSuccess get() = get("key_saved_success")
+    val testStatusNotTested get() = get("test_status_not_tested")
+    val testStatusTesting get() = get("test_status_testing")
+    val testStatusValid get() = get("test_status_valid")
+    val testStatusInvalid get() = get("test_status_invalid")
+    val testStatusRateLimited get() = get("test_status_rate_limited")
+    val testStatusNetworkError get() = get("test_status_network_error")
+    val testStatusServerError get() = get("test_status_server_error")
+    val testStatusAuthUnverified get() = get("test_status_auth_unverified")
+    val emptyResponseError get() = get("empty_response_error")
+    val selectProviderLabel get() = get("select_provider_label")
 
     // Usage Screen
     val rangeToday get() = get("range_today")
@@ -442,6 +457,21 @@ val EnglishStringsMap: Map<String, String> = mapOf(
     "no_keys_empty" to "No API keys added yet. Add a key to connect cloud models.",
     "status_enabled" to "Enabled",
     "status_disabled" to "Disabled",
+    "save_api_key" to "Save API key",
+    "show_key" to "Show API key",
+    "hide_key" to "Hide API key",
+    "key_duplicate_error" to "This API key is already saved for this provider.",
+    "key_saved_success" to "API key saved securely.",
+    "test_status_not_tested" to "Not Tested",
+    "test_status_testing" to "Testing...",
+    "test_status_valid" to "Valid",
+    "test_status_invalid" to "Invalid",
+    "test_status_rate_limited" to "Rate Limited",
+    "test_status_network_error" to "Network Error",
+    "test_status_server_error" to "Server Error",
+    "test_status_auth_unverified" to "Authentication Unverified",
+    "empty_response_error" to "Provider returned an empty response.",
+    "select_provider_label" to "Provider",
 
     "range_today" to "Today",
     "range_7_days" to "7 days",
@@ -681,6 +711,21 @@ val HinglishStringsMap: Map<String, String> = mapOf(
     "no_keys_empty" to "Abhi koi API key nahi hai. Cloud models jodne ke liye key daalo.",
     "status_enabled" to "Chalu",
     "status_disabled" to "Band",
+    "save_api_key" to "API key save karo",
+    "show_key" to "API key dikhao",
+    "hide_key" to "API key chhupao",
+    "key_duplicate_error" to "Ye API key is provider ke liye pehle se saved hai.",
+    "key_saved_success" to "API key safely save ho gayi.",
+    "test_status_not_tested" to "Check nahi hui",
+    "test_status_testing" to "Check ho rahi hai...",
+    "test_status_valid" to "Valid",
+    "test_status_invalid" to "Invalid",
+    "test_status_rate_limited" to "Rate Limited",
+    "test_status_network_error" to "Network Error",
+    "test_status_server_error" to "Server Error",
+    "test_status_auth_unverified" to "Auth verify nahi hui",
+    "empty_response_error" to "Provider ne khaali jawab bheja.",
+    "select_provider_label" to "Provider",
 
     "range_today" to "Aaj",
     "range_7_days" to "7 din",

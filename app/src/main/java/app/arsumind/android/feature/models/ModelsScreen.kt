@@ -55,6 +55,11 @@ import app.arsumind.android.core.design.CostStatusBadge
 import app.arsumind.android.domain.CostStatus
 import kotlinx.coroutines.launch
 
+import androidx.compose.foundation.clickable
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.runtime.saveable.rememberSaveable
+
 @Composable
 fun ModelsScreen(
     container: AppContainer,
@@ -64,6 +69,7 @@ fun ModelsScreen(
     val colors = ArsuTheme.colors
     val s = ArsuTheme.strings
     val scope = rememberCoroutineScope()
+    val snackbar = remember { SnackbarHostState() }
 
     val models by (repo?.models?.collectAsState(initial = emptyList()) ?: remember { mutableStateOf(emptyList()) })
     val evidence by (repo?.costEvidence?.collectAsState(initial = emptyList()) ?: remember { mutableStateOf(emptyList()) })
@@ -74,12 +80,13 @@ fun ModelsScreen(
     val provMap = remember(providers) { providers.associateBy { it.id } }
 
     var refreshing by remember { mutableStateOf(false) }
-    var filter by remember { mutableStateOf("all") }
+    var filter by rememberSaveable { mutableStateOf("all") }
     var showAddManual by remember { mutableStateOf(false) }
     var verifyFreeTarget by remember { mutableStateOf<Pair<String, String>?>(null) }
 
     Scaffold(
         containerColor = colors.canvas,
+        snackbarHost = { SnackbarHost(snackbar) },
         topBar = {
             Row(
                 modifier = Modifier
@@ -104,10 +111,23 @@ fun ModelsScreen(
                         onClick = {
                             refreshing = true
                             scope.launch {
-                                credentials.filter { it.enabled }.forEach { cred ->
-                                    repo?.testAndSyncModels(cred.id)
+                                try {
+                                    var syncedCount = 0
+                                    var failedCount = 0
+                                    credentials.filter { it.enabled }.forEach { cred ->
+                                        val res = repo?.testAndSyncModels(cred.id)
+                                        if (res != null && res.models.isNotEmpty()) syncedCount += res.models.size
+                                        else if (res?.error != null) failedCount++
+                                    }
+                                    snackbar.showSnackbar(
+                                        if (failedCount == 0) "Synced $syncedCount models."
+                                        else "Synced $syncedCount models ($failedCount provider error(s))."
+                                    )
+                                } catch (e: Exception) {
+                                    snackbar.showSnackbar("Refresh failed: ${e.message ?: "error"}")
+                                } finally {
+                                    refreshing = false
                                 }
-                                refreshing = false
                             }
                         }
                     ) {
@@ -229,6 +249,19 @@ fun ModelsScreen(
             title = { Text(s.addManualModel, color = colors.primaryText) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(s.selectProviderLabel, style = ArsuType.metadata, color = colors.secondaryText)
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        providers.forEach { p ->
+                            FilterChip(
+                                selected = p.id == selectedProv,
+                                onClick = { selectedProv = p.id },
+                                label = { Text(p.name, style = ArsuType.metadata) }
+                            )
+                        }
+                    }
                     OutlinedTextField(
                         value = modelId,
                         onValueChange = { modelId = it },
@@ -236,11 +269,13 @@ fun ModelsScreen(
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
-                    Row(verticalAlignment = Alignment.CenterVertically) {
+                    Row(
+                        modifier = Modifier.clickable { vision = !vision },
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
                         Checkbox(checked = vision, onCheckedChange = { vision = it })
                         Text("Supports images (vision)", style = ArsuType.metadata, color = colors.primaryText)
                     }
-                    Text("Provider: ${provMap[selectedProv]?.name ?: selectedProv}", style = ArsuType.metadata, color = colors.secondaryText)
                 }
             },
             confirmButton = {

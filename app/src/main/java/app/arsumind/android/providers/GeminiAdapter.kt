@@ -82,6 +82,9 @@ class GeminiAdapter(
                 val status = when (norm.kind) {
                     ApiErrorKind.UNAUTHORIZED_401 -> CredentialStatus.REJECTED
                     ApiErrorKind.FORBIDDEN_403 -> CredentialStatus.ACCESS_DENIED
+                    ApiErrorKind.RATE_LIMITED_429 -> CredentialStatus.RATE_LIMITED
+                    ApiErrorKind.OFFLINE, ApiErrorKind.TIMEOUT -> CredentialStatus.NETWORK_ERROR
+                    ApiErrorKind.SERVER_5XX -> CredentialStatus.SERVER_ERROR
                     else -> CredentialStatus.UNVERIFIED
                 }
                 AuthTestResult(status = status, error = norm)
@@ -195,17 +198,20 @@ class GeminiAdapter(
         val startedAt = System.currentTimeMillis()
         var firstTokenAt: Long? = null
         var finishReason = "STOP"
+        var emittedFailure = false
 
         try {
             call.execute().use { resp ->
                 if (!resp.isSuccessful) {
                     val snippet = runCatching { resp.body?.string()?.take(2048) }.getOrNull()
+                    emittedFailure = true
                     trySend(StreamEvent.Failure(ErrorNormalizer.fromHttpStatus(resp.code, snippet, resp.headers)))
                     return@use
                 }
 
                 trySend(StreamEvent.Start(cleanModel, baseUrl))
                 val input = resp.body?.byteStream() ?: run {
+                    emittedFailure = true
                     trySend(StreamEvent.Failure(NormalizedApiError(ApiErrorKind.INCOMPLETE_STREAM, safeMessage = "Empty stream body.")))
                     return@use
                 }
@@ -219,10 +225,22 @@ class GeminiAdapter(
                         val root = runCatching { json.parseToJsonElement(data).jsonObject }.getOrNull()
                             ?: return@parseStream true
 
+                        root["error"]?.jsonObject?.let { errObj ->
+                            val msg = errObj["message"]?.jsonPrimitive?.contentOrNull
+                            emittedFailure = true
+                            trySend(
+                                StreamEvent.Failure(
+                                    NormalizedApiError(ApiErrorKind.SERVER_5XX, safeMessage = msg ?: "Gemini stream error")
+                                )
+                            )
+                            return@parseStream false
+                        }
+
                         root["candidates"]?.jsonArray?.firstOrNull()?.jsonObject?.let { cand ->
                             cand["finishReason"]?.jsonPrimitive?.contentOrNull?.let { fr ->
                                 finishReason = fr
                                 if (fr == "SAFETY" || fr == "PROHIBITED_CONTENT" || fr == "RECITATION") {
+                                    emittedFailure = true
                                     trySend(
                                         StreamEvent.Failure(
                                             NormalizedApiError(ApiErrorKind.SAFETY_REFUSAL, safeMessage = "Gemini stopped generation ($fr).")
@@ -253,7 +271,7 @@ class GeminiAdapter(
                     }
                 )
 
-                if (!call.isCanceled()) {
+                if (!call.isCanceled() && !emittedFailure) {
                     val now = System.currentTimeMillis()
                     trySend(
                         StreamEvent.Finish(

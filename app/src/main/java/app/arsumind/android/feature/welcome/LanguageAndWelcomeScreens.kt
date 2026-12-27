@@ -44,10 +44,11 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -70,13 +71,12 @@ import app.arsumind.android.core.design.ArsuTheme
 import app.arsumind.android.core.design.ArsuType
 import app.arsumind.android.core.design.ArsuWordmark
 import app.arsumind.android.core.design.ProviderAvatar
-import app.arsumind.android.core.security.HostValidationResult
 import app.arsumind.android.core.security.HostValidator
-import app.arsumind.android.domain.ConsentScope
-import app.arsumind.android.domain.CredentialStatus
 import app.arsumind.android.domain.ProviderType
-import app.arsumind.android.providers.AuthTestResult
-import kotlinx.coroutines.launch
+import app.arsumind.android.feature.keys.ApiKeysViewModel
+import app.arsumind.android.feature.keys.KeyTestBadge
+import app.arsumind.android.feature.keys.keyTestBadgeColor
+import app.arsumind.android.feature.keys.keyTestBadgeLabel
 
 @Composable
 fun LanguageSelectorScreen(
@@ -86,7 +86,7 @@ fun LanguageSelectorScreen(
 ) {
     val colors = ArsuTheme.colors
     val s = ArsuTheme.strings
-    var selected by remember { mutableStateOf(initialSelection) }
+    var selected by rememberSaveable { mutableStateOf(initialSelection) }
 
     Column(
         modifier = Modifier
@@ -273,6 +273,7 @@ private fun WelcomeInfoRow(icon: ImageVector, title: String, body: String) {
 @Composable
 fun ProviderSetupWizardScreen(
     container: AppContainer,
+    apiKeysViewModel: ApiKeysViewModel,
     onComplete: () -> Unit,
     onSkipToOffline: () -> Unit,
     onBack: () -> Unit
@@ -280,26 +281,14 @@ fun ProviderSetupWizardScreen(
     val colors = ArsuTheme.colors
     val s = ArsuTheme.strings
     val context = LocalContext.current
-    val scope = rememberCoroutineScope()
 
-    var selectedType by remember { mutableStateOf(ProviderType.OPENROUTER) }
-    var customBaseUrl by remember { mutableStateOf("") }
-    var apiKey by remember { mutableStateOf("") }
-    var nickname by remember { mutableStateOf("") }
-    var revealKey by remember { mutableStateOf(false) }
+    val uiState by apiKeysViewModel.uiState.collectAsState()
+    val selectedType = uiState.setupSelectedProvider
+    val draft = uiState.activeSetupDraft
+    val testing = uiState.isSetupTesting
+    val saving = uiState.isSetupSaving
 
-    var allowInAuto by remember { mutableStateOf(false) }
-    var allowText by remember { mutableStateOf(true) }
-    var allowContext by remember { mutableStateOf(true) }
-    var allowImages by remember { mutableStateOf(false) }
-
-    var testing by remember { mutableStateOf(false) }
-    var testResult by remember { mutableStateOf<AuthTestResult?>(null) }
-    var validationError by remember { mutableStateOf<String?>(null) }
-    var savedProviderId by remember { mutableStateOf<String?>(null) }
-    var savedCredId by remember { mutableStateOf<String?>(null) }
-
-    val effectiveUrl = if (selectedType.isCustom) customBaseUrl else selectedType.defaultBaseUrl
+    val effectiveUrl = if (selectedType.isCustom) draft.baseUrl else selectedType.defaultBaseUrl
     val domainPreview = remember(effectiveUrl) {
         if (effectiveUrl.isBlank()) "" else HostValidator.extractHostOrFallback(effectiveUrl)
     }
@@ -331,7 +320,7 @@ fun ProviderSetupWizardScreen(
         Text(s.setupProviderTitle, style = ArsuType.screenTitle, color = colors.primaryText)
         Text(s.setupProviderSubtitle, style = ArsuType.metadata.copy(fontSize = 14.sp), color = colors.secondaryText)
 
-        // Provider grid
+        // Provider grid (per-provider drafts preserved when switching!)
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             ProviderType.realProviders.chunked(2).forEach { pair ->
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -340,11 +329,7 @@ fun ProviderSetupWizardScreen(
                         Surface(
                             modifier = Modifier
                                 .weight(1f)
-                                .clickable {
-                                    selectedType = p
-                                    testResult = null
-                                    validationError = null
-                                },
+                                .clickable { apiKeysViewModel.selectSetupProvider(p) },
                             shape = RoundedCornerShape(14.dp),
                             color = if (isSel) colors.userBubble else colors.surface,
                             border = BorderStroke(if (isSel) 2.dp else 1.dp, if (isSel) colors.cyanFocus else colors.divider)
@@ -379,11 +364,8 @@ fun ProviderSetupWizardScreen(
 
         if (selectedType.isCustom) {
             OutlinedTextField(
-                value = customBaseUrl,
-                onValueChange = {
-                    customBaseUrl = it
-                    validationError = null
-                },
+                value = draft.baseUrl,
+                onValueChange = { url -> apiKeysViewModel.updateSetupDraft { it.copy(baseUrl = url) } },
                 label = { Text(s.customBaseUrlLabel) },
                 placeholder = { Text("https://api.example.com/v1") },
                 singleLine = true,
@@ -401,21 +383,17 @@ fun ProviderSetupWizardScreen(
         }
 
         OutlinedTextField(
-            value = apiKey,
-            onValueChange = {
-                apiKey = it
-                validationError = null
-                testResult = null
-            },
+            value = draft.apiKeyInput,
+            onValueChange = { v -> apiKeysViewModel.updateSetupDraft { it.copy(apiKeyInput = v) } },
             label = { Text(s.keyFieldLabel) },
             singleLine = true,
-            visualTransformation = if (revealKey) VisualTransformation.None else PasswordVisualTransformation(),
+            visualTransformation = if (draft.revealKey) VisualTransformation.None else PasswordVisualTransformation(),
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
             trailingIcon = {
-                IconButton(onClick = { revealKey = !revealKey }) {
+                IconButton(onClick = { apiKeysViewModel.updateSetupDraft { it.copy(revealKey = !it.revealKey) } }) {
                     Icon(
-                        imageVector = if (revealKey) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
-                        contentDescription = null,
+                        imageVector = if (draft.revealKey) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                        contentDescription = if (draft.revealKey) s.hideKey else s.showKey,
                         tint = colors.secondaryText
                     )
                 }
@@ -430,8 +408,8 @@ fun ProviderSetupWizardScreen(
         )
 
         OutlinedTextField(
-            value = nickname,
-            onValueChange = { nickname = it },
+            value = draft.alias,
+            onValueChange = { v -> apiKeysViewModel.updateSetupDraft { it.copy(alias = v) } },
             label = { Text(s.keyNicknameLabel) },
             singleLine = true,
             modifier = Modifier.fillMaxWidth(),
@@ -466,7 +444,6 @@ fun ProviderSetupWizardScreen(
             }
         }
 
-        // Strict Free info & Test Connection
         Surface(
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(16.dp),
@@ -475,26 +452,25 @@ fun ProviderSetupWizardScreen(
         ) {
             Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(s.consentTitle, style = ArsuType.button, color = colors.primaryText)
-                ConsentRow(s.consentAutoAllow, allowInAuto) { allowInAuto = it }
-                ConsentRow(s.consentText, allowText) { allowText = it }
-                ConsentRow(s.consentContext, allowContext) { allowContext = it }
-                ConsentRow(s.consentImages, allowImages) { allowImages = it }
+                ConsentRow(s.consentAutoAllow, draft.allowInAuto) { c -> apiKeysViewModel.updateSetupDraft { it.copy(allowInAuto = c) } }
+                ConsentRow(s.consentText, draft.allowText) { c -> apiKeysViewModel.updateSetupDraft { it.copy(allowText = c) } }
+                ConsentRow(s.consentContext, draft.allowContext) { c -> apiKeysViewModel.updateSetupDraft { it.copy(allowContext = c) } }
+                ConsentRow(s.consentImages, draft.allowImages) { c -> apiKeysViewModel.updateSetupDraft { it.copy(allowImages = c) } }
             }
         }
 
-        if (validationError != null) {
+        draft.validationError?.let { errMsg ->
             Surface(shape = RoundedCornerShape(12.dp), color = colors.errorBlocked.copy(alpha = 0.14f)) {
                 Row(modifier = Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
                     Icon(Icons.Rounded.ErrorOutline, contentDescription = null, tint = colors.errorBlocked)
                     Spacer(Modifier.width(8.dp))
-                    Text(validationError!!, style = ArsuType.metadata, color = colors.errorBlocked)
+                    Text(errMsg, style = ArsuType.metadata, color = colors.errorBlocked)
                 }
             }
         }
 
-        testResult?.let { res ->
-            val ok = res.status == CredentialStatus.KEY_ACCEPTED || res.status == CredentialStatus.GENERATION_VERIFIED
-            val tint = if (ok) colors.freeSuccess else if (res.status == CredentialStatus.LIST_LOADED_KEY_UNVERIFIED) colors.limitedWarning else colors.errorBlocked
+        if (draft.testBadge != KeyTestBadge.NOT_TESTED || draft.testMessage.isNotBlank()) {
+            val tint = keyTestBadgeColor(draft.testBadge, colors)
             Surface(
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(14.dp),
@@ -502,54 +478,22 @@ fun ProviderSetupWizardScreen(
                 border = BorderStroke(1.dp, tint.copy(alpha = 0.4f))
             ) {
                 Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    val headline = when (res.status) {
-                        CredentialStatus.KEY_ACCEPTED -> "${s.testKeyAccepted} · ${s.testModelsListed} (${res.models.size})"
-                        CredentialStatus.LIST_LOADED_KEY_UNVERIFIED -> "${s.testListLoadedUnverified} (${res.models.size})"
-                        CredentialStatus.GENERATION_VERIFIED -> s.testGenVerified
-                        CredentialStatus.REJECTED -> s.keyRejected
-                        CredentialStatus.ACCESS_DENIED -> s.accessDenied
-                        else -> res.error?.safeMessage ?: s.offlineError
+                    Text(keyTestBadgeLabel(draft.testBadge, s), style = ArsuType.button, color = tint)
+                    if (draft.testMessage.isNotBlank()) {
+                        Text(draft.testMessage, style = ArsuType.metadata, color = colors.primaryText)
                     }
-                    Text(headline, style = ArsuType.button, color = tint)
-                    if (res.note.isNotBlank()) {
-                        Text(res.note, style = ArsuType.metadata, color = colors.primaryText)
+                    if (draft.testBadge == KeyTestBadge.VALID) {
+                        Text(s.testGenSkipped, style = ArsuType.metadata, color = colors.secondaryText)
                     }
-                    Text(s.testGenSkipped, style = ArsuType.metadata, color = colors.secondaryText)
                 }
             }
         }
 
+        // Separate in-memory Test Connection button — NEVER saves, overwrites, or clears the entered API key!
         ArsuSecondaryButton(
-            text = if (testing) s.stateChecking else s.testConnection,
-            enabled = !testing && apiKey.isNotBlank(),
-            onClick = {
-                val repo = container.repository ?: return@ArsuSecondaryButton
-                if (selectedType.isCustom) {
-                    val check = HostValidator.validateHttpsBaseUrl(customBaseUrl)
-                    if (check is HostValidationResult.Invalid) {
-                        validationError = check.reason
-                        return@ArsuSecondaryButton
-                    }
-                }
-                testing = true
-                validationError = null
-                scope.launch {
-                    val (prov, cred) = repo.saveProviderAndKey(
-                        type = selectedType,
-                        displayName = selectedType.displayName,
-                        baseUrl = effectiveUrl,
-                        apiKey = apiKey,
-                        alias = nickname,
-                        consent = ConsentScope(allowInAuto, allowText, allowContext, allowImages),
-                        existingProviderId = savedProviderId,
-                        existingCredentialId = savedCredId
-                    )
-                    savedProviderId = prov.id
-                    savedCredId = cred.id
-                    testResult = repo.testAndSyncModels(cred.id)
-                    testing = false
-                }
-            },
+            text = if (testing) s.testStatusTesting else s.testConnection,
+            enabled = !testing && !saving && draft.apiKeyInput.isNotBlank(),
+            onClick = { apiKeysViewModel.testSetupConnection() },
             modifier = Modifier.fillMaxWidth()
         )
         if (testing) {
@@ -558,35 +502,23 @@ fun ProviderSetupWizardScreen(
             }
         }
 
+        // Explicit Save API Key button (keeps key masked & encrypted without leaving screen)
+        if (draft.existingCredentialId != null && draft.existingMaskedLastFour.isNotBlank()) {
+            Text(
+                text = "${s.keySavedSuccess} (${draft.existingMaskedLastFour})",
+                style = ArsuType.metadata,
+                color = colors.freeSuccess
+            )
+        }
+
         ArsuPrimaryButton(
-            text = s.startChat,
-            enabled = !testing && (savedCredId != null || apiKey.isNotBlank()),
+            text = s.saveApiKey + " & " + s.startChat,
+            enabled = !testing && !saving && (draft.existingCredentialId != null || draft.apiKeyInput.isNotBlank()),
             onClick = {
-                val repo = container.repository ?: return@ArsuPrimaryButton
-                scope.launch {
-                    if (savedCredId == null && apiKey.isNotBlank()) {
-                        if (selectedType.isCustom) {
-                            val check = HostValidator.validateHttpsBaseUrl(customBaseUrl)
-                            if (check is HostValidationResult.Invalid) {
-                                validationError = check.reason
-                                return@launch
-                            }
-                        }
-                        repo.saveProviderAndKey(
-                            type = selectedType,
-                            displayName = selectedType.displayName,
-                            baseUrl = effectiveUrl,
-                            apiKey = apiKey,
-                            alias = nickname,
-                            consent = ConsentScope(allowInAuto, allowText, allowContext, allowImages)
-                        )
-                    } else if (savedProviderId != null) {
-                        repo.updateProviderConsent(
-                            savedProviderId!!,
-                            ConsentScope(allowInAuto, allowText, allowContext, allowImages)
-                        )
-                    }
+                if (draft.existingCredentialId != null && draft.apiKeyInput.isBlank()) {
                     onComplete()
+                } else {
+                    apiKeysViewModel.saveSetupKey { _, _ -> onComplete() }
                 }
             },
             modifier = Modifier.fillMaxWidth()

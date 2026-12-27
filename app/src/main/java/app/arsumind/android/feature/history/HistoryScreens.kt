@@ -58,6 +58,9 @@ import kotlinx.coroutines.launch
 import java.text.DateFormat
 import java.util.Date
 
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.saveable.rememberSaveable
+
 @Composable
 fun HistorySearchScreen(
     container: AppContainer,
@@ -70,12 +73,16 @@ fun HistorySearchScreen(
     val s = ArsuTheme.strings
     val scope = rememberCoroutineScope()
 
-    var tabIndex by remember { mutableIntStateOf(initialTab) }
-    var query by remember { mutableStateOf("") }
+    var tabIndex by rememberSaveable { mutableIntStateOf(initialTab) }
+    var query by rememberSaveable { mutableStateOf("") }
     var renamingChat by remember { mutableStateOf<ChatEntity?>(null) }
     var renameText by remember { mutableStateOf("") }
     var deletingChat by remember { mutableStateOf<Pair<ChatEntity, Boolean>?>(null) }
     var showDeleteAllConfirm by remember { mutableStateOf(false) }
+
+    LaunchedEffect(initialTab) {
+        tabIndex = initialTab
+    }
 
     val searchResults by (
         if (query.isBlank()) repo?.activeChats
