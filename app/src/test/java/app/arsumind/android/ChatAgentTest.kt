@@ -51,4 +51,13 @@ class ChatAgentTest {
         assertTrue(requireNotNull(ChatAgent.plan("Isko PDF bana do",listOf("Excel banao"),false)).reuse)
         assertTrue(runCatching { ChatAgent.decode(plan, response.replace(",\"500\"", ""), false) }.isFailure)
     }
+
+    @Test fun calculationsCannotCallOtherTools() {
+        assertTrue(ChatAgent.localCalculation("/agent gst 500 18")!!.contains("590.00"))
+        assertNull(ChatAgent.localCalculation("divide 2 0"))
+        val task = requireNotNull(ChatAgent.resolve("/agent calculate 6 times 7", emptyList(), null, false))
+        val response = ChatAgent.decode(task, """{"tool":"calculate","operation":"multiply","a":6,"b":7}""", false)
+        assertTrue((response as ChatAgent.Reply.Answer).text.endsWith("42"))
+        assertTrue(runCatching { ChatAgent.decode(task, """{"tool":"document","title":"x","body":"x"}""", false) }.isFailure)
+    }
 }

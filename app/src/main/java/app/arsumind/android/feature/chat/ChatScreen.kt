@@ -364,6 +364,14 @@ fun ChatScreen(
                     tint = if (strictFree) colors.freeSuccess else colors.errorBlocked,
                     onClick = { viewModel.showPricingSheet(true) }
                 )
+                if (!state.isOfflineDemo && !state.isTemporary) {
+                    StatusPill(
+                        label = if (state.agentEnabled) "Agent ON" else "Agent OFF",
+                        icon = Icons.Rounded.ForkRight,
+                        tint = if (state.agentEnabled) colors.cyanFocus else colors.secondaryText,
+                        onClick = { viewModel.toggleAgent() }
+                    )
+                }
                 if (state.isOfflineDemo) {
                     StatusPill(
                         label = s.offlineDemoLabel,
@@ -514,6 +522,20 @@ fun ChatScreen(
                     .padding(horizontal = ArsuSpacing.horizontalMargin, vertical = 10.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
+                if (state.agentEnabled && state.draft.trim() == "/agent" && !state.isTemporary && !state.isOfflineDemo) {
+                    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf(
+                            "Invoice · PDF + Excel" to "Sample invoice PDF and Excel bana do",
+                            "GST" to "/agent gst 500 18",
+                            "Word" to "/agent Create a Word document about ",
+                            "Slides" to "/agent Create a presentation about "
+                        ).forEach { (label, value) ->
+                            TextButton(onClick = {
+                                viewModel.updateDraft(if (!hl && label.startsWith("Invoice")) "Create a sample invoice in PDF and Excel" else value)
+                            }) { Text(label, color = colors.cyanFocus) }
+                        }
+                    }
+                }
                 if (state.pendingAttachments.isNotEmpty()) {
                     LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         items(state.pendingAttachments, key = { it.id }) { att ->
@@ -546,6 +568,16 @@ fun ChatScreen(
                                 onDismissRequest = { showAttachMenu = false },
                                 containerColor = colors.raisedSheet
                             ) {
+                                if (state.agentEnabled && !state.isTemporary && !state.isOfflineDemo) {
+                                    DropdownMenuItem(
+                                        text = { Text(if (hl) "Agent se kaam karao" else "Ask Agent", color = colors.primaryText) },
+                                        leadingIcon = { Icon(Icons.Rounded.ForkRight, null, tint = colors.cyanFocus) },
+                                        onClick = {
+                                            showAttachMenu = false
+                                            viewModel.prepareAgent()
+                                        }
+                                    )
+                                }
                                 DropdownMenuItem(
                                     text = { Text(s.pickFromGallery, color = colors.primaryText) },
                                     leadingIcon = { Icon(Icons.Rounded.PhotoLibrary, contentDescription = null, tint = colors.cyanFocus) },

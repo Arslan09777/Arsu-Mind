@@ -160,10 +160,7 @@ fun ToolsScreen(
                                         if (isHl) "Meri website ka honest checklist-based SEO & UX audit report format banao (fake scores mat daalna)."
                                         else "Prepare an honest website SEO & UX audit checklist template without fabricated scores."
                                     )
-                                    ArsuToolId.AGENT_MODE -> onStartChatWithPrompt(
-                                        if (isHl) "Is task ko step-by-step plan karo aur final output table/report mein do:"
-                                        else "Plan this task step by step and produce a structured final report:"
-                                    )
+                                    ArsuToolId.AGENT_MODE -> onStartChatWithPrompt("/agent ")
                                     ArsuToolId.CSV_EXPORT -> showQuickDoc = "CSV"
                                     ArsuToolId.FILE_CONVERTER -> showQuickDoc = "Convert"
                                 }

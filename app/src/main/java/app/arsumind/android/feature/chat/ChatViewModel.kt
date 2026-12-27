@@ -69,6 +69,7 @@ data class ChatUiState(
     val messages: List<MessageEntity> = emptyList(),
     val attachmentsByMessage: Map<String, List<AttachmentEntity>> = emptyMap(),
     val draft: String = "",
+    val agentEnabled: Boolean = true,
     val pendingAttachments: List<ChatAttachmentInput> = emptyList(),
     val turnState: TurnState? = null,
     val activeProviderLabel: String = "",
@@ -127,6 +128,17 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
 
     fun updateDraft(text: String) {
         _uiState.update { it.copy(draft = text, statusNotice = null) }
+    }
+
+    fun prepareAgent() {
+        _uiState.update { state ->
+            if (state.isStreaming || state.isTemporary || state.isOfflineDemo) state
+            else state.copy(agentEnabled = true, draft = "/agent " + state.draft.removePrefix("/agent "))
+        }
+    }
+
+    fun toggleAgent() {
+        _uiState.update { if (it.isStreaming) it else it.copy(agentEnabled = !it.agentEnabled) }
     }
 
     fun clearToast() {
@@ -204,6 +216,8 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
             _uiState.update { it.copy(showDiscardTempDialog = true) }
             return
         }
+        stopGeneration()
+        chatLoadSeq++
         clearTempState()
         chatObserveJob?.cancel()
         attachObserveJob?.cancel()
@@ -355,6 +369,11 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
         val state = _uiState.value
         val text = state.draft.trim()
         val atts = state.pendingAttachments
+        if (text.equals("/agent", true) && state.agentEnabled) {
+            _uiState.update { it.copy(toastMessage = if (language == AppLanguage.HINGLISH)
+                "Kaam likho ya shortcut chuno." else "Describe a task or choose a shortcut.") }
+            return
+        }
         if (text.isEmpty() && atts.isEmpty()) return
         if (state.isStreaming) return
 
@@ -547,7 +566,7 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
         plan: ChatAgent.Plan, draft: ChatAgent.Draft, chat: String, message: String, hl: Boolean
     ): String {
         val failed = AgentExecutor(container.fileManager).execute(plan, draft, chat, message) { ext ->
-            _uiState.update { it.copy(statusNotice = if (hl) "$ext ban raha hai…" else "Creating $ext…") }
+            _uiState.update { it.copy(turnState = TurnState.STREAMING, statusNotice = if (hl) "$ext ban raha hai…" else "Creating $ext…") }
         }
         val notice = if (failed.isEmpty()) "" else if (hl)
             "\n\nSave nahi hua · ${failed.joinToString()}. Data aur storage check karo."
@@ -594,11 +613,15 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
                 val recent = prior.asReversed().asSequence().filter { it.role == MessageRole.USER.name }
                     .take(4).map { it.content.take(1500) }.toList().asReversed()
                 val previous = prior.lastOrNull { it.role == MessageRole.ASSISTANT.name && it.state == TurnState.COMPLETE.name }
-                val plan = if (ephemeral) null else ChatAgent.resolve(text, recent, previous?.content, attachments.isNotEmpty())
+                val plan = if (ephemeral || !state.agentEnabled) null else withContext(Dispatchers.Default) {
+                    ChatAgent.resolve(text, recent, previous?.content, attachments.isNotEmpty())
+                }
                 if (plan != null && attachments.isEmpty()) {
                     // A sample or a direct re-export needs no provider, API key or paid request.
                     val source = previous?.content.orEmpty()
-                    val local = ChatAgent.sampleBill(plan, hl) ?: if (
+                    val calculation = if (plan.kind == "assistant") ChatAgent.localCalculation(text) else null
+                    val local = calculation?.let { ChatAgent.Draft(if (hl) "Hisaab" else "Calculation", it) }
+                        ?: ChatAgent.sampleBill(plan, hl) ?: if (
                         plan.reuse && source.startsWith("# ") && source.contains('\n') &&
                         previous != null && container.fileManager.watchFiles(previous.chatId).first().any { it.messageId == previous.id }
                     ) ChatAgent.Draft(source.substringBefore('\n').removePrefix("# ").take(80),
@@ -954,7 +977,7 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
                         when (evt) {
                             is StreamEvent.Start -> {
                                 _uiState.update { it.copy(turnState = TurnState.STREAMING,
-                                    statusNotice = if (plan == null) null else if (hl) "Details taiyar ho rahi hain…" else "Preparing document…") }
+                                    statusNotice = if (plan == null) null else if (hl) "Agent kaam kar raha hai…" else "Agent working…") }
                             }
                             is StreamEvent.Delta -> {
                                 hasEmittedOutput = true
@@ -1064,6 +1087,7 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
                                 runCatching { ChatAgent.decode(plan, content, hl) }.getOrNull()
                             }
                             when (reply) {
+                                is ChatAgent.Reply.Answer -> reply.text
                                 is ChatAgent.Reply.Ready -> generate(plan, reply.draft, resolvedChatId, assistantMsgId, hl)
                                 is ChatAgent.Reply.Ask -> ChatAgent.question(plan, reply.question, hl)
                                 null -> if (hl) "Model se sahi file data nahi mila. Retry karo ya ARSU Tools se banao."

@@ -99,9 +99,9 @@ object ToolRegistry {
         ),
         ToolDefinition(
             ArsuToolId.AGENT_MODE,
-            "Task planner", "Task planner",
-            "Draft a step-by-step plan in chat.",
-            "Chat mein step-by-step plan banao."
+            "ARSU Agent", "ARSU Agent",
+            "Calculate, analyse data or create files in chat.",
+            "Chat mein calculation, data analysis aur files banao."
         )
     )
 }

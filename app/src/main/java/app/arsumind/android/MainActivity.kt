@@ -439,7 +439,8 @@ private fun MainAppShell(
                     language = lang,
                     onOpenFiles = { route = AppRoute.FILES },
                     onStartChatWithPrompt = { prompt ->
-                        chatViewModel.updateDraft(prompt)
+                        if (prompt == "/agent ") chatViewModel.prepareAgent()
+                        else chatViewModel.updateDraft(prompt)
                         route = AppRoute.CHAT
                     },
                     onBack = { route = AppRoute.CHAT }
