@@ -42,13 +42,39 @@ object PptxGenerator {
         if (currentBullets.isNotEmpty() || slides.isEmpty()) {
             slides.add(PptSlide(currentTitle, currentBullets.toList()))
         }
-        return slides
+        return slides.flatMap { slide ->
+            val pages = mutableListOf<PptSlide>()
+            val points = mutableListOf<String>()
+            var used = 0
+            fun flush() {
+                if (points.isNotEmpty()) pages.add(PptSlide(slide.title, points.toList()))
+                points.clear()
+                used = 0
+            }
+            for (point in slide.bullets) {
+                var remaining = point
+                while (remaining.isNotEmpty()) {
+                    val cut = if (remaining.length <= 260) remaining.length else {
+                        val space = remaining.lastIndexOf(' ', 260)
+                        if (space > 100) space else if (remaining[259].isHighSurrogate()) 259 else 260
+                    }
+                    val part = remaining.take(cut)
+                    val cost = (part.length + 53) / 54
+                    if (used + cost > 9) flush()
+                    points.add(part)
+                    used += cost
+                    remaining = remaining.drop(cut).trimStart()
+                }
+            }
+            flush()
+            pages.ifEmpty { listOf(slide) }
+        }
     }
 
     fun writePresentation(slides: List<PptSlide>, targetFile: File, accentHex: String = "A99BFF"): File {
         require(slides.isNotEmpty()) { "Presentation needs at least one slide." }
         targetFile.parentFile?.mkdirs()
-        val cleanAccent = accentHex.removePrefix("#").take(6).ifBlank { "A99BFF" }
+        val cleanAccent = accentHex.removePrefix("#").takeIf { it.matches(Regex("[0-9a-fA-F]{6}")) } ?: "A99BFF"
 
         FileOutputStream(targetFile).use { fos ->
             ZipOutputStream(fos).use { zip ->
@@ -132,16 +158,21 @@ object PptxGenerator {
         // Accent bar
         append("""<p:sp><p:nvSpPr><p:cNvPr id="2" name="Bar"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="180000" cy="6858000"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:solidFill><a:srgbClr val="$accentHex"/></a:solidFill></p:spPr></p:sp>""")
         // Title box
-        val titleSize = if (isCover) 4000 else 2800
+        val titleSize = when {
+            slide.title.length > 70 -> 2000
+            slide.title.length > 35 -> 2600
+            isCover -> 4000
+            else -> 3000
+        }
         append("""<p:sp><p:nvSpPr><p:cNvPr id="3" name="Title"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr>""")
         append("""<p:spPr><a:xfrm><a:off x="700000" y="650000"/><a:ext cx="10500000" cy="1100000"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr>""")
-        append("""<p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr sz="$titleSize" b="1"><a:solidFill><a:srgbClr val="F5F5FF"/></a:solidFill></a:rPr><a:t>${xmlEsc(slide.title)}</a:t></a:r></a:p></p:txBody></p:sp>""")
+        append("""<p:txBody><a:bodyPr><a:normAutofit/></a:bodyPr><a:lstStyle/><a:p><a:r><a:rPr sz="$titleSize" b="1"><a:solidFill><a:srgbClr val="F5F5FF"/></a:solidFill></a:rPr><a:t>${xmlEsc(slide.title)}</a:t></a:r></a:p></p:txBody></p:sp>""")
         // Bullets box
         append("""<p:sp><p:nvSpPr><p:cNvPr id="4" name="Body"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr>""")
         append("""<p:spPr><a:xfrm><a:off x="700000" y="2000000"/><a:ext cx="10500000" cy="4000000"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr>""")
-        append("""<p:txBody><a:bodyPr wrap="square"/><a:lstStyle/>""")
+        append("""<p:txBody><a:bodyPr wrap="square"><a:normAutofit/></a:bodyPr><a:lstStyle/>""")
         if (slide.bullets.isEmpty()) {
-            append("""<a:p><a:r><a:rPr sz="1800"><a:solidFill><a:srgbClr val="A8A8C2"/></a:solidFill></a:rPr><a:t>Generated locally in ARSU Mind</a:t></a:r></a:p>""")
+            append("""<a:p><a:r><a:rPr sz="1800"><a:solidFill><a:srgbClr val="A8A8C2"/></a:solidFill></a:rPr><a:t></a:t></a:r></a:p>""")
         } else {
             slide.bullets.forEach { b ->
                 append("""<a:p><a:r><a:rPr sz="2000"><a:solidFill><a:srgbClr val="E2E8F0"/></a:solidFill></a:rPr><a:t>• ${xmlEsc(b)}</a:t></a:r></a:p>""")

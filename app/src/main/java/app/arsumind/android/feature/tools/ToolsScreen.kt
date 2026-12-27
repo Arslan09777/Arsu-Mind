@@ -334,7 +334,7 @@ fun ToolsScreen(
                         }
                     }
                     failure?.let { Text(it, color = colors.errorBlocked) }
-                    OutlinedTextField(title, { title = it }, label = { Text(if (isHl) "Title likho" else "Title") }, singleLine = true)
+                    OutlinedTextField(title, { title = it.take(80) }, label = { Text(if (isHl) "Title likho" else "Title") }, singleLine = true)
                     OutlinedTextField(body, { body = it }, label = { Text(if (isHl) "Text ya Markdown table paste karo" else "Paste text or a Markdown table") }, minLines = 4, maxLines = 8)
                 }
             },

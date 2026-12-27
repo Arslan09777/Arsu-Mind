@@ -431,9 +431,11 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
                     hasAttachments = false
                 )
                 val canProceed = if (isAuto) {
-                    SmartAutoRouter.rank(
+                    withContext(Dispatchers.Default) {
+                        SmartAutoRouter.rank(
                         allCandidates, clean, false, ContextBudgeter.estimateTokens(clean), null, emptySet(), gateCtx
-                    ).isNotEmpty()
+                        ).isNotEmpty()
+                    }
                 } else {
                     val pinned = state.pinnedCandidate!!
                     val fresh = allCandidates.firstOrNull {
@@ -606,14 +608,16 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
                     listOf(state.pinnedCandidate to "Offline demo")
                 } else if (isAuto) {
                     val estPromptTokens = ContextBudgeter.estimateTokens(text) + attachments.sumOf { it.estimatedTokens }
-                    SmartAutoRouter.rank(
+                    withContext(Dispatchers.Default) {
+                        SmartAutoRouter.rank(
                         candidates = allCandidates,
                         prompt = text,
                         hasImages = attachments.isNotEmpty(),
                         estimatedPromptTokens = estPromptTokens,
                         currentRouteKey = stickyRouteKey,
                         gateContext = gateCtx
-                    ).map { it.candidate to it.reason }
+                        ).map { it.candidate to it.reason }
+                    }
                 } else {
                     val pinned = state.pinnedCandidate
                     if (pinned == null) {

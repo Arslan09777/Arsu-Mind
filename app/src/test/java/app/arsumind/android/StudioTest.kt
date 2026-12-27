@@ -47,6 +47,13 @@ class StudioTest {
         assertTrue(runCatching { bill.copy(lines = "Item | ? | 500").render(true) }.isFailure)
     }
 
+    @Test fun paginateLongSlidesWithoutDroppingWords() {
+        val paragraph = List(300) { "sales" }.joinToString(" ")
+        val slides = PptxGenerator.buildSlidesFromMarkdown("Sales", paragraph)
+        assertTrue(slides.size > 1)
+        assertEquals(paragraph, slides.flatMap { it.bullets }.joinToString(" "))
+    }
+
     @Test fun tablesAreEditable() {
         val file = File.createTempFile("studio",".docx")
         try {
