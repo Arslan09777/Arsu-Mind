@@ -40,6 +40,13 @@ class StudioTest {
         assertTrue(DocumentBrief.instructions("invoice PDF banao").isNotEmpty())
     }
 
+    @Test fun invoiceMath() {
+        val bill = BillDraft("Studio", "Client", "INV-1", "2026-12-27",
+            "Website | 1 | 50000\nHosting | 1 | 5000", "18")
+        assertTrue(bill.render(false).contains("₹64900.00"))
+        assertTrue(runCatching { bill.copy(lines = "Item | ? | 500").render(true) }.isFailure)
+    }
+
     @Test fun tablesAreEditable() {
         val file = File.createTempFile("studio",".docx")
         try {

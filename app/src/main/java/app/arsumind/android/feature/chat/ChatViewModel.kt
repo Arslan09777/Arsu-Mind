@@ -900,7 +900,8 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
                                 hasEmittedOutput = true
                                 buffer.append(evt.text)
                                 val t = System.currentTimeMillis()
-                                if (t - lastFlushMs >= if (buffer.length > 4000) 250L else 145L) {
+                                val interval = if (buffer.length > 4000) 250L else 145L
+                                if (t - lastFlushMs >= interval) {
                                     lastFlushMs = t
                                     currentAssistantMsg = currentAssistantMsg.copy(
                                         content = buffer.toString(),

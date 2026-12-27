@@ -284,7 +284,11 @@ class ModelHealthTester(private val repo: ArsuRepository) {
         val finalLatency = latency ?: (now - started)
         val err = failure
         val replyText = buf.toString()
-        val structuredOk = mode != TestingMode.FULL_CAPABILITY || (replyText.contains("{") && replyText.contains("}"))
+        val structuredOk = mode != TestingMode.FULL_CAPABILITY || runCatching {
+            val json = kotlinx.serialization.json.Json.parseToJsonElement(replyText)
+            json is kotlinx.serialization.json.JsonObject &&
+                (json["status"] as? kotlinx.serialization.json.JsonPrimitive)?.content == "ok"
+        }.getOrDefault(false)
         val outcome = when {
             err == null && replyText.isNotBlank() -> SingleModelTestOutcome(
                 candidate.providerId, candidate.modelId, ModelHealthStatus.WORKING,
@@ -388,12 +392,12 @@ class ModelHealthTester(private val repo: ArsuRepository) {
         cancelled = false
         paused = false
         val filtered = candidates
-            .distinctBy { "${it.providerId}:${it.modelId}" }
             .filter {
-                it.capabilities.isChatCompatible &&
-                    !it.isRetired &&
+                it.providerEnabled && it.credentialEnabled && !it.isHidden &&
+                    it.capabilities.isChatCompatible && !it.isRetired &&
                     (includeDeprecated || it.healthStatus != ModelHealthStatus.DEPRECATED)
             }
+            .distinctBy { it.providerId to it.modelId }
             .sortedBy {
                 when (it.healthStatus) {
                     ModelHealthStatus.NOT_TESTED -> 0
@@ -428,10 +432,7 @@ class ModelHealthTester(private val repo: ArsuRepository) {
             if (cancelled) break
             while (paused && !cancelled) delay(250)
             if (cancelled) break
-            if (c.providerId in pausedProviders) {
-                tested++
-                continue
-            }
+            if (c.providerId in pausedProviders) continue
 
             _progress.update {
                 it.copy(currentProvider = c.providerName, currentModelId = c.modelId, testedCount = tested)

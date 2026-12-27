@@ -76,8 +76,8 @@ object ToolRegistry {
         ToolDefinition(
             ArsuToolId.INVOICE_GENERATOR,
             "Invoice Generator", "Invoice Generator",
-            "Build clean GST-ready business invoices from your Business Profile.",
-            "Apne Business Profile se clean invoice aur PDF/Excel banao."
+            "Enter items and calculate GST locally. Save as PDF or Word.",
+            "Items aur GST se PDF ya Word invoice banao."
         ),
         ToolDefinition(
             ArsuToolId.QUOTATION_GENERATOR,
@@ -94,14 +94,14 @@ object ToolRegistry {
         ToolDefinition(
             ArsuToolId.FILE_CONVERTER,
             "File Converter", "File Converter",
-            "Convert tables/notes between XLSX, CSV, PDF, DOCX, and PPTX.",
-            "Tables aur notes ko XLSX, CSV, PDF, DOCX, PPTX mein convert karo."
+            "Paste text or Markdown tables and choose an output format.",
+            "Text ya table paste karo aur file ka format chuno."
         ),
         ToolDefinition(
             ArsuToolId.AGENT_MODE,
-            "Agent Mode", "Agent Mode",
-            "Controlled step-by-step workflow planner with cancellation.",
-            "Step-by-step controlled task execution cancellation ke saath."
+            "Task planner", "Task planner",
+            "Draft a step-by-step plan in chat.",
+            "Chat mein step-by-step plan banao."
         )
     )
 }

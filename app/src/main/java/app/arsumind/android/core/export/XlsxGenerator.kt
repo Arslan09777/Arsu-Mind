@@ -456,6 +456,12 @@ object XlsxGenerator {
             }
             append("""</row>""")
         }
-        append("""</sheetData></worksheet>""")
+        append("</sheetData>")
+        if (sheet.freezeHeader && sheet.rows.size > 1 && maxCols > 0) {
+            val end = if ((sheet.rows.last().firstOrNull() as? XlsxCell.Text)?.value == "Grand Total")
+                sheet.rows.size - 1 else sheet.rows.size
+            append("""<autoFilter ref="A1:${colLetter(maxCols - 1)}$end"/>""")
+        }
+        append("</worksheet>")
     }
 }

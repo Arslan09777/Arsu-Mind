@@ -116,7 +116,10 @@ object DocumentExporter {
     }
 
     private fun escapeCsvCell(value: String): String {
-        val v = value.replace("\"", "\"\"")
+        val input = value.trimStart()
+        val safe = if (input.isNotEmpty() && input.first() in listOf('=', '+', '-', '@') && input.toBigDecimalOrNull() == null)
+            "'" + value else value
+        val v = safe.replace("\"", "\"\"")
         return if (v.contains(',') || v.contains('"') || v.contains('\n') || v.contains('\r')) {
             "\"$v\""
         } else v

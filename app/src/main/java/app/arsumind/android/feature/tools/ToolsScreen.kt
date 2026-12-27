@@ -4,6 +4,7 @@ import android.content.Intent
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -75,6 +76,7 @@ fun ToolsScreen(
 
     var showCalculator by remember { mutableStateOf(false) }
     var showTemplatePicker by remember { mutableStateOf(false) }
+    var billKind by remember { mutableStateOf<String?>(null) }
     var showQuickDoc by remember { mutableStateOf<String?>(null) }
 
     Scaffold(
@@ -152,14 +154,8 @@ fun ToolsScreen(
                                         if (isHl) "Main photo attach kar raha hoon. Is bill/table ko clean Markdown table mein nikalo taaki main Excel (.xlsx) download kar sakoon."
                                         else "Extract the attached photo/bill into a clean Markdown table with Product, Quantity, and Price columns so I can export it as an Excel (.xlsx) file."
                                     )
-                                    ArsuToolId.INVOICE_GENERATOR -> onStartChatWithPrompt(
-                                        if (isHl) "Ek professional invoice banao. Pehle seller, client, date, items, quantity, rate aur tax ki details poochho."
-                                        else "Draft an invoice. Ask me for business, client, date, items, quantities, prices and tax before drafting."
-                                    )
-                                    ArsuToolId.QUOTATION_GENERATOR -> onStartChatWithPrompt(
-                                        if (isHl) "Client ke liye professional quotation banao headings aur pricing table ke saath."
-                                        else "Draft a professional client quotation with headings and a pricing table."
-                                    )
+                                    ArsuToolId.INVOICE_GENERATOR -> billKind = "Invoice"
+                                    ArsuToolId.QUOTATION_GENERATOR -> billKind = "Quotation"
                                     ArsuToolId.WEBSITE_AUDIT -> onStartChatWithPrompt(
                                         if (isHl) "Meri website ka honest checklist-based SEO & UX audit report format banao (fake scores mat daalna)."
                                         else "Prepare an honest website SEO & UX audit checklist template without fabricated scores."
@@ -190,6 +186,64 @@ fun ToolsScreen(
                 }
             }
         }
+    }
+
+    billKind?.let { kind ->
+        var seller by remember { mutableStateOf("") }
+        var client by remember { mutableStateOf("") }
+        var reference by remember { mutableStateOf("") }
+        var date by remember { mutableStateOf(java.time.LocalDate.now().toString()) }
+        var lines by remember { mutableStateOf("") }
+        var gst by remember { mutableStateOf("") }
+        var format by remember { mutableStateOf("PDF") }
+        var busy by remember { mutableStateOf(false) }
+        var failure by remember { mutableStateOf<String?>(null) }
+        val draft = remember(seller, client, reference, date, lines, gst, isHl) {
+            runCatching {
+                app.arsumind.android.core.export.BillDraft(seller, client, reference, date, lines, gst).render(isHl)
+            }.getOrNull()
+        }
+        AlertDialog(
+            containerColor = colors.raisedSheet,
+            onDismissRequest = { if (!busy) billKind = null },
+            title = { Text(kind, color = colors.primaryText) },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(seller, { seller = it }, label = { Text(if (isHl) "Business ka naam" else "Business name") }, singleLine = true)
+                    OutlinedTextField(client, { client = it }, label = { Text("Client") }, singleLine = true)
+                    OutlinedTextField(reference, { reference = it }, label = { Text("$kind no.") }, singleLine = true)
+                    OutlinedTextField(date, { date = it }, label = { Text(if (isHl) "Tareekh" else "Date") }, singleLine = true)
+                    Text(if (isHl) "Har item nayi line par. Jaise Shirt | 10 | 500" else "One item per line, e.g. Shirt | 10 | 500", color = colors.secondaryText)
+                    OutlinedTextField(lines, { lines = it }, label = { Text("Item | Qty | Rate (₹)") }, minLines = 2, maxLines = 5)
+                    OutlinedTextField(gst, { gst = it }, label = { Text("GST % (optional)") }, singleLine = true)
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        listOf("PDF", "DOCX").forEach { ext ->
+                            FilterChip(selected = format == ext, onClick = { format = ext }, label = { Text(ext) })
+                        }
+                    }
+                    if (draft != null) Text(draft.substringAfterLast("## "), color = colors.freeSuccess, style = ArsuType.button)
+                    else Text(if (isHl) "Details aur item format check karo." else "Complete the fields and check the item format.", color = colors.secondaryText)
+                    failure?.let { Text(it, color = colors.errorBlocked) }
+                }
+            },
+            confirmButton = {
+                TextButton(enabled = !busy && draft != null, onClick = {
+                    if (draft != null) {
+                        busy = true
+                        scope.launch {
+                            val result = if (format == "PDF") container.fileManager.savePdfFromMarkdown(kind, draft)
+                                else container.fileManager.saveDocxFromMarkdown(kind, draft)
+                            busy = false
+                            result.onSuccess { billKind = null; onOpenFiles() }
+                                .onFailure { failure = if (isHl) "Save nahi hua" else "Could not save file" }
+                        }
+                    }
+                }) { Text(if (busy) "…" else if (isHl) "Save karo" else "Save to Files") }
+            },
+            dismissButton = {
+                TextButton(enabled = !busy, onClick = { billKind = null }) { Text(s.cancel) }
+            }
+        )
     }
 
     if (showCalculator) {
@@ -271,7 +325,7 @@ fun ToolsScreen(
             containerColor = colors.raisedSheet,
             title = { Text(if (isHl) "$format banao" else "Create $format", color = colors.primaryText) },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     if (kind == "Convert") {
                         Row(Modifier.horizontalScroll(rememberScrollState())) {
                             listOf("PDF","XLSX","DOCX","CSV","PPTX").forEach { ext ->
