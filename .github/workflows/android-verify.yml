@@ -1,7 +1,13 @@
 name: Android verification
 on:
   push:
-    branches: [codex/document-studio-performance]
+    branches:
+      - main
+      - codex/document-studio-performance
+      - 'integrate/**'
+  pull_request:
+    branches:
+      - main
   workflow_dispatch:
 permissions:
   contents: read

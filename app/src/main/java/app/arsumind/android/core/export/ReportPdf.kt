@@ -137,8 +137,9 @@ internal class ReportPdf {
         val blocks = DocumentLayout.parse(content)
         require(blocks.isNotEmpty()) { "Empty document" }
         wide = blocks.any { it is DocumentLayout.Table && it.rows.first().size > 5 }
-        PdfDocument().use {
-            doc = it
+        val pdf = PdfDocument()
+        doc = pdf
+        try {
             nextPage()
             try {
                 paragraph(title, 24f, true)
@@ -149,9 +150,11 @@ internal class ReportPdf {
                     is DocumentLayout.Table -> table(b.rows)
                 }
             } finally {
-                doc.finishPage(page)
+                if (::page.isInitialized) doc.finishPage(page)
             }
             file.outputStream().buffered().use { out -> doc.writeTo(out) }
+        } finally {
+            pdf.close()
         }
     }
 }
