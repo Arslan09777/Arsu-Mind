@@ -82,6 +82,7 @@ import app.arsumind.android.feature.models.ModelsScreen
 import app.arsumind.android.feature.settings.SettingsScreen
 import app.arsumind.android.feature.usage.UsageScreen
 import app.arsumind.android.feature.files.FilesScreen
+import app.arsumind.android.feature.studio.DocumentStudioScreen
 import app.arsumind.android.feature.testing.ModelTestingScreen
 import app.arsumind.android.feature.tools.ToolsScreen
 import app.arsumind.android.feature.welcome.LanguageSelectorScreen
@@ -89,6 +90,7 @@ import app.arsumind.android.feature.welcome.ProviderSetupWizardScreen
 import app.arsumind.android.feature.welcome.WelcomeScreen
 import androidx.compose.material.icons.rounded.Build
 import androidx.compose.material.icons.rounded.Folder
+import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.Science
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.lifecycle.ViewModel
@@ -103,6 +105,7 @@ private enum class AppRoute {
     SEARCH,
     ARCHIVED,
     TRASH,
+    DOCUMENT_STUDIO,
     TOOLS,
     FILES,
     MODELS,
@@ -436,6 +439,13 @@ private fun MainAppShell(
                     onBack = { route = AppRoute.CHAT }
                 )
 
+                AppRoute.DOCUMENT_STUDIO -> DocumentStudioScreen(
+                    container = container,
+                    language = lang,
+                    onOpenFiles = { route = AppRoute.FILES },
+                    onBack = { route = AppRoute.CHAT }
+                )
+
                 AppRoute.TOOLS -> ToolsScreen(
                     container = container,
                     language = lang,
@@ -561,6 +571,7 @@ private fun AppDrawerContent(
                 }
             } else {
                 item {
+                    DrawerItemRow(Icons.Rounded.Palette, "Document Studio", { onNavigate(AppRoute.DOCUMENT_STUDIO) }, accent = colors.primary)
                     DrawerItemRow(Icons.Rounded.Build, "ARSU Tools", { onNavigate(AppRoute.TOOLS) }, accent = colors.cyanFocus)
                     DrawerItemRow(Icons.Rounded.Folder, "ARSU Files", { onNavigate(AppRoute.FILES) })
                     HorizontalDivider(color = colors.divider, modifier = Modifier.padding(12.dp))
