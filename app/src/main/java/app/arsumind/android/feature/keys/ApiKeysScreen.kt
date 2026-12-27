@@ -116,8 +116,9 @@ fun ApiKeysScreen(
     var deletingCred by remember { mutableStateOf<CredentialEntity?>(null) }
 
     LaunchedEffect(uiState.toastMessage) {
-        uiState.toastMessage?.let {
-            snackbar.showSnackbar(it)
+        uiState.toastMessage?.let { raw ->
+            val msg = if (raw == ApiKeysViewModel.TOAST_KEY_SAVED) s.keySavedSuccess else raw
+            snackbar.showSnackbar(msg)
             viewModel.clearToast()
         }
     }

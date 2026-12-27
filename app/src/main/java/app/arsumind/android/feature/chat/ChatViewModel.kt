@@ -180,14 +180,12 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
         if (state.isTemporary || state.isOfflineDemo) return
         val db = repo?.db ?: return
         viewModelScope.launch {
-            val existing = db.chatDao().getChat(chatId) ?: return@launch
-            db.chatDao().upsert(
-                existing.copy(
-                    mode = if (candidate == null) ChatMode.AUTO.name else ChatMode.MANUAL.name,
-                    pinnedProviderId = candidate?.providerId,
-                    pinnedCredentialId = candidate?.credentialId,
-                    pinnedModelId = candidate?.modelId
-                )
+            db.chatDao().updateRoute(
+                chatId = chatId,
+                mode = if (candidate == null) ChatMode.AUTO.name else ChatMode.MANUAL.name,
+                providerId = candidate?.providerId,
+                credentialId = candidate?.credentialId,
+                modelId = candidate?.modelId
             )
         }
     }
@@ -996,10 +994,7 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
         val existing = state.chatId
         if (existing != null) {
             if (!state.isTemporary && !state.isOfflineDemo) {
-                val chat = repo?.db?.chatDao()?.getChat(existing)
-                if (chat != null) {
-                    repo.db.chatDao().upsert(chat.copy(updatedAtMillis = System.currentTimeMillis()))
-                }
+                repo?.db?.chatDao()?.touchUpdatedAt(existing, System.currentTimeMillis())
             }
             return existing
         }

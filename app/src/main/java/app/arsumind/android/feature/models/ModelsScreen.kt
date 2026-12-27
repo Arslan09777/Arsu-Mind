@@ -84,6 +84,31 @@ fun ModelsScreen(
     var showAddManual by remember { mutableStateOf(false) }
     var verifyFreeTarget by remember { mutableStateOf<Pair<String, String>?>(null) }
 
+    val refreshModels: () -> Unit = {
+        if (!refreshing && credentials.isNotEmpty()) {
+            refreshing = true
+            scope.launch {
+                try {
+                    var syncedCount = 0
+                    var failedCount = 0
+                    credentials.filter { it.enabled }.forEach { cred ->
+                        val res = repo?.testAndSyncModels(cred.id)
+                        if (res != null && res.models.isNotEmpty()) syncedCount += res.models.size
+                        else if (res?.error != null) failedCount++
+                    }
+                    snackbar.showSnackbar(
+                        if (failedCount == 0) "Synced $syncedCount models."
+                        else "Synced $syncedCount models ($failedCount provider error(s))."
+                    )
+                } catch (e: Exception) {
+                    snackbar.showSnackbar("Refresh failed: ${e.message ?: "error"}")
+                } finally {
+                    refreshing = false
+                }
+            }
+        }
+    }
+
     Scaffold(
         containerColor = colors.canvas,
         snackbarHost = { SnackbarHost(snackbar) },
@@ -108,28 +133,7 @@ fun ModelsScreen(
                     }
                     IconButton(
                         enabled = !refreshing && credentials.isNotEmpty(),
-                        onClick = {
-                            refreshing = true
-                            scope.launch {
-                                try {
-                                    var syncedCount = 0
-                                    var failedCount = 0
-                                    credentials.filter { it.enabled }.forEach { cred ->
-                                        val res = repo?.testAndSyncModels(cred.id)
-                                        if (res != null && res.models.isNotEmpty()) syncedCount += res.models.size
-                                        else if (res?.error != null) failedCount++
-                                    }
-                                    snackbar.showSnackbar(
-                                        if (failedCount == 0) "Synced $syncedCount models."
-                                        else "Synced $syncedCount models ($failedCount provider error(s))."
-                                    )
-                                } catch (e: Exception) {
-                                    snackbar.showSnackbar("Refresh failed: ${e.message ?: "error"}")
-                                } finally {
-                                    refreshing = false
-                                }
-                            }
-                        }
+                        onClick = refreshModels
                     ) {
                         if (refreshing) {
                             CircularProgressIndicator(modifier = Modifier.size(20.dp), color = colors.cyanFocus, strokeWidth = 2.dp)
@@ -173,7 +177,29 @@ fun ModelsScreen(
 
             if (filtered.isEmpty()) {
                 Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    Text(s.noFreeModel, style = ArsuType.button, color = colors.secondaryText)
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Text(
+                            text = if (credentials.isEmpty()) s.noKeysEmpty else s.noFreeModel,
+                            style = ArsuType.button,
+                            color = colors.secondaryText
+                        )
+                        if (credentials.isNotEmpty() && models.isEmpty()) {
+                            TextButton(enabled = !refreshing, onClick = refreshModels) {
+                                if (refreshing) {
+                                    CircularProgressIndicator(modifier = Modifier.size(16.dp), color = colors.cyanFocus, strokeWidth = 2.dp)
+                                    Spacer(Modifier.width(6.dp))
+                                    Text(s.testStatusTesting, color = colors.cyanFocus)
+                                } else {
+                                    Icon(Icons.Rounded.Refresh, contentDescription = null, tint = colors.cyanFocus, modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text(s.refresh, color = colors.cyanFocus)
+                                }
+                            }
+                        }
+                    }
                 }
             } else {
                 LazyColumn(

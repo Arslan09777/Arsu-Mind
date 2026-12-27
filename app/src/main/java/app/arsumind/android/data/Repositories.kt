@@ -1,5 +1,6 @@
 package app.arsumind.android.data
 
+import androidx.room.withTransaction
 import app.arsumind.android.core.security.HostValidator
 import app.arsumind.android.core.security.KeystoreVault
 import app.arsumind.android.core.security.LogRedactor
@@ -50,7 +51,7 @@ class ArsuRepository(
         val existing = db.providerDao().getAll().map { it.id }.toSet()
         ProviderType.realProviders.forEach { type ->
             if (type.id !in existing && !type.isCustom) {
-                db.providerDao().upsert(
+                db.providerDao().insertIgnore(
                     ProviderEntity(
                         id = type.id,
                         name = type.displayName,
@@ -239,6 +240,8 @@ class ArsuRepository(
         existingCredentialId: String? = null,
         testedResult: AuthTestResult? = null
     ): SaveKeyResult = withContext(Dispatchers.IO) {
+        var newVaultRefWritten: String? = null
+        var oldVaultRefToDelete: String? = null
         try {
             val trimmedKey = apiKey.trim()
             val cleanUrl = baseUrl.ifBlank { type.defaultBaseUrl }.trimEnd('/')
@@ -295,13 +298,22 @@ class ArsuRepository(
                 customHeadersJson = prevProvider?.customHeadersJson ?: "{}",
                 lastModelsSyncMillis = prevProvider?.lastModelsSyncMillis
             )
-            db.providerDao().upsert(provider)
 
             val credId = existingCred?.id ?: "cred_${UUID.randomUUID().toString().take(8)}"
-            val vaultRef = existingCred?.vaultRef ?: "vref_$credId"
+            val oldVaultRef = existingCred?.vaultRef
+            // Write replacements to a fresh vaultRef and only delete the previous vaultRef AFTER DB commit & readback.
+            val vaultRef = if (trimmedKey.isNotEmpty()) {
+                "vref_${credId}_${UUID.randomUUID().toString().take(6)}"
+            } else {
+                oldVaultRef ?: "vref_$credId"
+            }
 
             val finalMasked = if (trimmedKey.isNotEmpty()) {
                 vault.storeSecret(vaultRef, trimmedKey)
+                newVaultRefWritten = vaultRef
+                if (oldVaultRef != null && oldVaultRef != vaultRef) {
+                    oldVaultRefToDelete = oldVaultRef
+                }
                 LogRedactor.maskKey(trimmedKey)
             } else {
                 existingCred?.maskedLastFour.orEmpty()
@@ -333,14 +345,30 @@ class ArsuRepository(
                 boundHost = host,
                 keyFingerprint = fingerprint
             )
-            db.credentialDao().upsert(cred)
 
-            if (testedResult != null && testedResult.models.isNotEmpty()) {
-                persistDiscoveredModels(provider, testedResult.models, now)
+            db.withTransaction {
+                // Uses Room @Upsert (ON CONFLICT DO UPDATE), never DELETE+INSERT.
+                db.providerDao().upsert(provider)
+                db.credentialDao().upsert(cred)
+                if (testedResult != null && testedResult.models.isNotEmpty()) {
+                    persistDiscoveredModels(provider, testedResult.models, now)
+                }
             }
 
-            SaveKeyResult.Saved(provider, cred)
+            // Defensive readback verification: never report Saved unless the row is actually present in SQLCipher.
+            val persisted = db.credentialDao().getById(credId)
+            if (persisted == null || persisted.vaultRef != vaultRef) {
+                newVaultRefWritten?.let { vault.deleteSecret(it) }
+                logDiagnostic("keys", "Credential readback check failed after save for $targetProviderId.")
+                return@withContext SaveKeyResult.Error("API key could not be verified in local database.")
+            }
+
+            // Safe to remove superseded secret now that the new credential is verified on disk.
+            oldVaultRefToDelete?.let { vault.deleteSecret(it) }
+
+            SaveKeyResult.Saved(provider, persisted)
         } catch (e: Exception) {
+            newVaultRefWritten?.let { runCatching { vault.deleteSecret(it) } }
             val safe = LogRedactor.redact(e.message ?: e.javaClass.simpleName)
             logDiagnostic("keys", "Save API key failed: $safe")
             SaveKeyResult.Error("Could not save encrypted key: $safe")
@@ -368,14 +396,12 @@ class ArsuRepository(
     }
 
     suspend fun updateProviderConsent(providerId: String, consent: ConsentScope) = withContext(Dispatchers.IO) {
-        val prov = db.providerDao().getById(providerId) ?: return@withContext
-        db.providerDao().upsert(
-            prov.copy(
-                allowInAuto = consent.allowInAuto,
-                allowText = consent.allowText,
-                allowContext = consent.allowContext,
-                allowImages = consent.allowImages
-            )
+        db.providerDao().updateConsent(
+            id = providerId,
+            allowInAuto = consent.allowInAuto,
+            allowText = consent.allowText,
+            allowContext = consent.allowContext,
+            allowImages = consent.allowImages
         )
     }
 
@@ -421,17 +447,18 @@ class ArsuRepository(
             )
         }
         val now = System.currentTimeMillis()
-        // Never clear maskedLastFour, vaultRef, boundHost, or keyFingerprint on test failure!
-        db.credentialDao().upsert(
-            cred.copy(
-                status = res.status.name,
-                lastTestedMillis = now,
-                lastTestNote = LogRedactor.redact(res.note.ifBlank { res.error?.safeMessage.orEmpty() })
-            )
+        // Targeted UPDATE never clears maskedLastFour, vaultRef, boundHost, or keyFingerprint on test failure!
+        db.credentialDao().updateTestStatus(
+            id = cred.id,
+            status = res.status.name,
+            lastTestedMillis = now,
+            lastTestNote = LogRedactor.redact(res.note.ifBlank { res.error?.safeMessage.orEmpty() })
         )
 
         if (res.models.isNotEmpty()) {
-            persistDiscoveredModels(prov, res.models, now)
+            db.withTransaction {
+                persistDiscoveredModels(prov, res.models, now)
+            }
             logDiagnostic("models", "Synced ${res.models.size} models for ${prov.name} (${res.status.name}).")
         } else if (res.error != null) {
             logDiagnostic("auth", "${prov.name} check failed: ${res.error.kind} (${res.error.httpCode ?: "-"})")
@@ -483,8 +510,11 @@ class ArsuRepository(
         }
         db.modelDao().upsertAll(modelEntities)
         val activeIds = models.map { it.modelId }
-        db.modelDao().markRetiredNotIn(prov.id, activeIds)
-        db.providerDao().upsert(prov.copy(lastModelsSyncMillis = now))
+        if (activeIds.isNotEmpty()) {
+            db.modelDao().markRetiredNotIn(prov.id, activeIds)
+        }
+        // Targeted UPDATE prevents ON DELETE CASCADE on credentials & models!
+        db.providerDao().updateLastSync(prov.id, now)
     }
 
     suspend fun addManualModel(

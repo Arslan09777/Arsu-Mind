@@ -6,6 +6,7 @@ import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import androidx.room.Transaction
 import androidx.room.Update
+import androidx.room.Upsert
 import kotlinx.coroutines.flow.Flow
 
 @Dao
@@ -19,8 +20,27 @@ interface ProviderDao {
     @Query("SELECT * FROM providers WHERE id = :id")
     suspend fun getById(id: String): ProviderEntity?
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    // Uses SQLite ON CONFLICT DO UPDATE (never DELETE+INSERT), preventing ON DELETE CASCADE on credentials & models.
+    @Upsert
     suspend fun upsert(entity: ProviderEntity)
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertIgnore(entity: ProviderEntity)
+
+    @Query("UPDATE providers SET lastModelsSyncMillis = :syncMillis WHERE id = :id")
+    suspend fun updateLastSync(id: String, syncMillis: Long)
+
+    @Query(
+        "UPDATE providers SET allowInAuto = :allowInAuto, allowText = :allowText, " +
+            "allowContext = :allowContext, allowImages = :allowImages WHERE id = :id"
+    )
+    suspend fun updateConsent(
+        id: String,
+        allowInAuto: Boolean,
+        allowText: Boolean,
+        allowContext: Boolean,
+        allowImages: Boolean
+    )
 
     @Query("DELETE FROM providers WHERE id = :id")
     suspend fun deleteById(id: String)
@@ -40,8 +60,22 @@ interface CredentialDao {
     @Query("SELECT * FROM credentials WHERE providerId = :providerId")
     suspend fun getForProvider(providerId: String): List<CredentialEntity>
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    @Upsert
     suspend fun upsert(entity: CredentialEntity)
+
+    @Query("UPDATE credentials SET enabled = :enabled WHERE id = :id")
+    suspend fun setEnabled(id: String, enabled: Boolean)
+
+    @Query(
+        "UPDATE credentials SET status = :status, lastTestedMillis = :lastTestedMillis, " +
+            "lastTestNote = :lastTestNote WHERE id = :id"
+    )
+    suspend fun updateTestStatus(
+        id: String,
+        status: String,
+        lastTestedMillis: Long,
+        lastTestNote: String
+    )
 
     @Query("DELETE FROM credentials WHERE id = :id")
     suspend fun deleteById(id: String)
@@ -58,10 +92,10 @@ interface ModelDao {
     @Query("SELECT * FROM models WHERE providerId = :providerId")
     suspend fun getForProvider(providerId: String): List<ModelEntity>
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    @Upsert
     suspend fun upsertAll(models: List<ModelEntity>)
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    @Upsert
     suspend fun upsert(model: ModelEntity)
 
     @Query("UPDATE models SET isFavorite = :favorite WHERE providerId = :providerId AND modelId = :modelId")
@@ -82,10 +116,10 @@ interface CostEvidenceDao {
     @Query("SELECT * FROM cost_evidence WHERE id = :id")
     suspend fun getById(id: String): CostEvidenceEntity?
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    @Upsert
     suspend fun upsert(evidence: CostEvidenceEntity)
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    @Upsert
     suspend fun upsertAll(list: List<CostEvidenceEntity>)
 
     @Query("DELETE FROM cost_evidence WHERE providerId = :providerId")
@@ -121,11 +155,27 @@ interface ChatDao {
     @Query("SELECT * FROM chats")
     suspend fun getAllChats(): List<ChatEntity>
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    // Uses SQLite ON CONFLICT DO UPDATE (never DELETE+INSERT), preventing ON DELETE CASCADE on messages & attachments.
+    @Upsert
     suspend fun upsert(chat: ChatEntity)
 
     @Update
     suspend fun update(chat: ChatEntity)
+
+    @Query(
+        "UPDATE chats SET mode = :mode, pinnedProviderId = :providerId, " +
+            "pinnedCredentialId = :credentialId, pinnedModelId = :modelId WHERE id = :chatId"
+    )
+    suspend fun updateRoute(
+        chatId: String,
+        mode: String,
+        providerId: String?,
+        credentialId: String?,
+        modelId: String?
+    )
+
+    @Query("UPDATE chats SET updatedAtMillis = :updatedAt WHERE id = :chatId")
+    suspend fun touchUpdatedAt(chatId: String, updatedAt: Long)
 
     @Query("UPDATE chats SET title = :title, updatedAtMillis = :now WHERE id = :chatId")
     suspend fun rename(chatId: String, title: String, now: Long)
@@ -172,10 +222,11 @@ interface MessageDao {
     @Query("SELECT * FROM messages WHERE id = :id")
     suspend fun getById(id: String): MessageEntity?
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    // Uses SQLite ON CONFLICT DO UPDATE (never DELETE+INSERT), preventing ON DELETE CASCADE on attachments.
+    @Upsert
     suspend fun upsert(message: MessageEntity)
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    @Upsert
     suspend fun upsertAll(messages: List<MessageEntity>)
 
     @Query("UPDATE messages SET isBookmarked = :bookmarked WHERE id = :id")
@@ -202,10 +253,10 @@ interface AttachmentDao {
     @Query("SELECT * FROM attachments")
     suspend fun getAll(): List<AttachmentEntity>
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    @Upsert
     suspend fun upsert(entity: AttachmentEntity)
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    @Upsert
     suspend fun upsertAll(entities: List<AttachmentEntity>)
 
     @Query("SELECT privateRef FROM attachments")
@@ -220,7 +271,7 @@ interface AttemptDao {
     @Query("SELECT * FROM attempts WHERE startedAtMillis >= :sinceMillis")
     suspend fun getSince(sinceMillis: Long): List<AttemptEntity>
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    @Upsert
     suspend fun upsert(attempt: AttemptEntity)
 
     @Query("DELETE FROM attempts")
@@ -235,7 +286,7 @@ interface RateLimitDao {
     @Query("SELECT * FROM rate_limits")
     suspend fun getAll(): List<RateLimitEntity>
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    @Upsert
     suspend fun upsert(entity: RateLimitEntity)
 
     @Query("DELETE FROM rate_limits")

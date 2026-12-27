@@ -167,8 +167,7 @@ class RepositoryApiKeyOperations(private val repo: ArsuRepository?) : ApiKeyOper
             ?: AuthTestResult(CredentialStatus.NETWORK_ERROR, note = "Storage unavailable.")
 
     override suspend fun setCredentialEnabled(credentialId: String, enabled: Boolean) {
-        val cred = repo?.db?.credentialDao()?.getById(credentialId) ?: return
-        repo.db.credentialDao().upsert(cred.copy(enabled = enabled))
+        repo?.db?.credentialDao()?.setEnabled(credentialId, enabled)
     }
 
     override suspend fun deleteCredentialKeepChats(credentialId: String) {
@@ -189,6 +188,10 @@ class RepositoryApiKeyOperations(private val repo: ArsuRepository?) : ApiKeyOper
 class ApiKeysViewModel(
     private val ops: ApiKeyOperations
 ) : ViewModel() {
+
+    companion object {
+        const val TOAST_KEY_SAVED = "__ARSU_KEY_SAVED__"
+    }
 
     private val _uiState = MutableStateFlow(ApiKeysUiState())
     val uiState: StateFlow<ApiKeysUiState> = _uiState.asStateFlow()
@@ -354,6 +357,10 @@ class ApiKeysViewModel(
             )
             when (res) {
                 is ArsuRepository.SaveKeyResult.Saved -> {
+                    val shouldAutoSync = res.credential.enabled && (
+                        draft.lastTestResult == null ||
+                            (draft.lastTestResult.status == CredentialStatus.KEY_ACCEPTED && draft.lastTestResult.models.isEmpty())
+                        )
                     _uiState.update { s ->
                         val updated = s.activeSetupDraft.copy(
                             existingProviderId = res.provider.id,
@@ -365,8 +372,11 @@ class ApiKeysViewModel(
                         s.copy(
                             isSetupSaving = false,
                             setupDrafts = s.setupDrafts + (draft.type to updated),
-                            toastMessage = "API key saved securely."
+                            toastMessage = TOAST_KEY_SAVED
                         )
+                    }
+                    if (shouldAutoSync) {
+                        testSavedCredential(res.credential.id)
                     }
                     onSaved(res.provider, res.credential)
                 }
@@ -610,14 +620,22 @@ class ApiKeysViewModel(
             )
             when (res) {
                 is ArsuRepository.SaveKeyResult.Saved -> {
+                    val keyEntered = draft.apiKeyInput.trim().isNotEmpty()
+                    val shouldAutoSync = keyEntered && res.credential.enabled && (
+                        draft.lastTestResult == null ||
+                            (draft.lastTestResult.status == CredentialStatus.KEY_ACCEPTED && draft.lastTestResult.models.isEmpty())
+                        )
                     _uiState.update {
                         it.copy(
                             isEditorOpen = false,
                             isEditorSaving = false,
                             isEditorTesting = false,
                             editorSaveError = null,
-                            toastMessage = "API key saved securely."
+                            toastMessage = TOAST_KEY_SAVED
                         )
+                    }
+                    if (shouldAutoSync) {
+                        testSavedCredential(res.credential.id)
                     }
                 }
                 is ArsuRepository.SaveKeyResult.DuplicateKey -> {

@@ -65,6 +65,7 @@ class ApiKeyRegressionTest {
         var saveCount = 0
         var deleteCount = 0
         var testInMemoryCount = 0
+        var testSavedCount = 0
         var duplicateNextSave = false
         val savedByCredId = mutableMapOf<String, CredentialEntity>()
 
@@ -110,7 +111,10 @@ class ApiKeyRegressionTest {
             return ArsuRepository.SaveKeyResult.Saved(p, c)
         }
 
-        override suspend fun testSaved(credentialId: String): AuthTestResult = testSavedHandler(credentialId)
+        override suspend fun testSaved(credentialId: String): AuthTestResult {
+            testSavedCount++
+            return testSavedHandler(credentialId)
+        }
         override suspend fun setCredentialEnabled(credentialId: String, enabled: Boolean) {}
         override suspend fun deleteCredentialKeepChats(credentialId: String) {
             deleteCount++
@@ -416,6 +420,67 @@ class ApiKeyRegressionTest {
         } finally {
             server.shutdown()
         }
+    }
+
+    @Test
+    fun saveUntestedKey_autoSyncsModelsAndKeepsSavedCredential() = runTest(testDispatcher) {
+        val ops = FakeOps()
+        val vm = ApiKeysViewModel(ops)
+
+        vm.openAddEditor(ProviderType.OPENROUTER)
+        vm.updateEditorDraft { it.copy(apiKeyInput = "sk-or-v1-directsave1234") }
+        vm.saveEditorKey()
+        advanceUntilIdle()
+
+        assertFalse(vm.uiState.value.isEditorOpen)
+        assertEquals(1, ops.saveCount)
+        assertEquals(1, ops.testSavedCount)
+        assertEquals(0, ops.deleteCount)
+        assertEquals(ApiKeysViewModel.TOAST_KEY_SAVED, vm.uiState.value.toastMessage)
+        assertEquals(KeyTestBadge.VALID, vm.uiState.value.cardTestFeedback["cred_1"]?.first)
+    }
+
+    @Test
+    fun saveAlreadyTestedRejectedOrMetadataOnly_doesNotRedundantlySync() = runTest(testDispatcher) {
+        val ops = FakeOps().apply {
+            testHandler = { _, _, _ -> AuthTestResult(CredentialStatus.REJECTED, note = "401") }
+        }
+        val vm = ApiKeysViewModel(ops)
+
+        // Rejected key saved explicitly -> do NOT spam a second testSaved call
+        vm.openAddEditor(ProviderType.OPENROUTER)
+        vm.updateEditorDraft { it.copy(apiKeyInput = "sk-or-v1-badkey") }
+        vm.testEditorConnection()
+        advanceUntilIdle()
+        vm.saveEditorKey()
+        advanceUntilIdle()
+        assertEquals(1, ops.saveCount)
+        assertEquals(0, ops.testSavedCount)
+
+        // Editing alias only (blank key input) -> do NOT trigger network test
+        val existingProv = ProviderEntity("openrouter", "OpenRouter", "https://openrouter.ai/api/v1", "openrouter", true, true, true, true, false)
+        val existingCred = CredentialEntity("c1", "openrouter", "Old", "•••• 1234", "vref_c1", "openrouter_default", true, CredentialStatus.KEY_ACCEPTED.name, 100L, "Valid", "openrouter.ai", "fp1")
+        vm.openEditEditor(existingProv, existingCred)
+        vm.updateEditorDraft { it.copy(alias = "Renamed Key") }
+        vm.saveEditorKey()
+        advanceUntilIdle()
+        assertEquals(2, ops.saveCount)
+        assertEquals(0, ops.testSavedCount)
+    }
+
+    @Test
+    fun daosNeverUseOnConflictReplace_preventingCascadeDeletes() {
+        val daosFile = listOf(
+            java.io.File("src/main/java/app/arsumind/android/data/Daos.kt"),
+            java.io.File("app/src/main/java/app/arsumind/android/data/Daos.kt")
+        ).firstOrNull { it.exists() }
+        assertTrue("Daos.kt must be readable from unit test working directory", daosFile != null)
+        val source = daosFile!!.readText()
+        assertFalse(
+            "Daos.kt must NEVER use OnConflictStrategy.REPLACE because SQLite REPLACE runs DELETE+INSERT and triggers ON DELETE CASCADE!",
+            source.contains("OnConflictStrategy.REPLACE")
+        )
+        assertTrue("Daos.kt must use Room @Upsert (ON CONFLICT DO UPDATE)", source.contains("@Upsert"))
     }
 
     @Test
