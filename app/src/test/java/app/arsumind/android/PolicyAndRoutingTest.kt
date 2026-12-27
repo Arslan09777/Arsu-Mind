@@ -145,9 +145,9 @@ class PolicyAndRoutingTest {
 
     @Test
     fun autoRouterAlwaysEnforcesStrictFreeAndRanksVision() {
-        val paidFast = candidate(id = "paid/gpt", status = CostStatus.PAID, vision = true, avgFirstTokenMs = 200.0)
-        val freeText = candidate(id = "free/text", status = CostStatus.VERIFIED_FREE, vision = false, avgFirstTokenMs = 400.0)
-        val freeVision = candidate(id = "free/vision", status = CostStatus.VERIFIED_FREE, vision = true, avgFirstTokenMs = 900.0)
+        val paidFast = candidate(id = "paid/gpt", status = CostStatus.PAID, vision = true, avgFirstTokenMs = 200.0).copy(healthStatus = app.arsumind.android.domain.ModelHealthStatus.WORKING)
+        val freeText = candidate(id = "free/text", status = CostStatus.VERIFIED_FREE, vision = false, avgFirstTokenMs = 400.0).copy(healthStatus = app.arsumind.android.domain.ModelHealthStatus.WORKING)
+        val freeVision = candidate(id = "free/vision", status = CostStatus.VERIFIED_FREE, vision = true, avgFirstTokenMs = 900.0).copy(healthStatus = app.arsumind.android.domain.ModelHealthStatus.WORKING)
 
         val ranked = SmartAutoRouter.rank(
             candidates = listOf(paidFast, freeText, freeVision),

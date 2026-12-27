@@ -1003,6 +1003,14 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
                         )
                         assistantMsg = currentAssistantMsg
                         saveMessage(resolvedChatId, currentAssistantMsg, ephemeral)
+                        if (!candidate.providerType.isFake) {
+                            repo?.markModelWorkingFromChat(
+                                providerId = candidate.providerId,
+                                modelId = candidate.modelId,
+                                latencyMs = finalLatency,
+                                firstTokenMs = finalFirstToken
+                            )
+                        }
                         succeeded = true
                         break
                     } else {

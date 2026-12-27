@@ -250,11 +250,43 @@ fun ModelsScreen(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                listOf("all" to s.filterAll, "free" to s.filterFree, "limited" to "Limited", "working" to "Working", "vision" to s.filterVision, "coding" to "Coding", "reasoning" to "Reasoning").forEach { (id, label) ->
+                listOf("all" to "All Working", "fav" to "Favs", "vision" to s.filterVision, "coding" to "Coding", "reasoning" to "Reasoning", "custom" to "Custom", "free" to s.filterFree, "limited" to "Limited").forEach { (id, label) ->
                     FilterChip(selected = filter == id, onClick = { filter = id }, label = { Text(label, style = ArsuType.metadata) })
                 }
                 TextButton(enabled = !testProgress.isRunning && candidates.isNotEmpty(), onClick = startBulkTest) {
                     Text("Test Eligible", style = ArsuType.metadata, color = colors.freeSuccess)
+                }
+                TextButton(enabled = !testProgress.isRunning && candidates.isNotEmpty(), onClick = {
+                    val failedOnes = candidates.filter {
+                        !it.isHidden && !it.isRetired && it.capabilities.isChatCompatible &&
+                            it.healthStatus in setOf(
+                                ModelHealthStatus.FAILED,
+                                ModelHealthStatus.RATE_LIMITED,
+                                ModelHealthStatus.TEMP_UNAVAILABLE,
+                                ModelHealthStatus.ACCESS_DENIED
+                            )
+                    }
+                    if (failedOnes.isEmpty()) {
+                        scope.launch { snackbar.showSnackbar("No failed models to retest.") }
+                    } else {
+                        scope.launch {
+                            repo?.modelHealthTester?.runQueue(
+                                failedOnes,
+                                allowUnapprovedLimitedFree = policy.enableLimitedFreeModels,
+                                includeDeprecated = false
+                            )
+                        }
+                    }
+                }) {
+                    Text("Retest Failed", style = ArsuType.metadata, color = colors.limitedWarning)
+                }
+                TextButton(onClick = {
+                    scope.launch {
+                        repo?.cleanNonWorkingModels(null)
+                        snackbar.showSnackbar("Cleaned non-working models from My Models.")
+                    }
+                }) {
+                    Text("Clean List", style = ArsuType.metadata, color = colors.secondaryText)
                 }
                 if (tabIndex == 3) {
                     TextButton(onClick = { scope.launch(Dispatchers.IO) { repo?.db?.modelDao()?.restoreAllHidden() } }) {
@@ -263,25 +295,31 @@ fun ModelsScreen(
                 }
             }
 
-            val filtered = remember(models, evMap, tabIndex, filter, searchQuery) {
+            val filtered = remember(models, evMap, provMap, tabIndex, filter, searchQuery) {
                 models.filter { m ->
                     val health = runCatching { ModelHealthStatus.valueOf(m.healthStatus) }.getOrDefault(ModelHealthStatus.NOT_TESTED)
                     val ev = m.costEvidenceId?.let { evMap[it] }
                     val st = ev?.status?.let { runCatching { CostStatus.valueOf(it) }.getOrNull() } ?: CostStatus.UNKNOWN
+                    val isCustomProv = provMap[m.providerId]?.adapterType == "custom"
+                    val isChat = m.supportsText && m.capabilitiesCsv.split(',')
+                        .mapNotNull { runCatching { ModelCapabilityCategory.valueOf(it.trim()) }.getOrNull() }
+                        .let { it.isEmpty() || it.any { cat -> cat.isChatCompatible } }
                     val tabOk = when (tabIndex) {
-                        0 -> m.inMyModels && !m.isHidden && !health.isUnavailableBucket && !m.isRetired
+                        0 -> health == ModelHealthStatus.WORKING && isChat && !m.isHidden && !m.isRetired
                         1 -> !m.isHidden
                         2 -> m.isFavorite && !m.isHidden
                         3 -> m.isHidden
                         else -> health.isUnavailableBucket || m.isRetired
                     }
                     val filterOk = when (filter) {
+                        "fav" -> m.isFavorite
                         "free" -> st == CostStatus.VERIFIED_FREE
                         "limited" -> st == CostStatus.LIMITED_FREE
                         "working" -> health == ModelHealthStatus.WORKING
                         "vision" -> m.supportsVision
                         "coding" -> m.capabilitiesCsv.contains(ModelCapabilityCategory.CODING.name)
                         "reasoning" -> m.capabilitiesCsv.contains(ModelCapabilityCategory.REASONING.name)
+                        "custom" -> isCustomProv
                         else -> true
                     }
                     val qOk = searchQuery.isBlank() || m.displayName.contains(searchQuery.trim(), true) || m.modelId.contains(searchQuery.trim(), true)

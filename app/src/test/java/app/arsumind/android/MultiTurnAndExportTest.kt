@@ -168,7 +168,8 @@ class MultiTurnAndExportTest {
             costEvidence = CostEvidence("ev_$id", "openrouter", id, "openrouter", "r", "s", now - 1000, now + Constants.MAX_EVIDENCE_AGE_MS, CostStatus.VERIFIED_FREE, true),
             consent = ConsentScope(allowInAuto = true, allowText = true, allowContext = true),
             providerEnabled = true,
-            credentialEnabled = true
+            credentialEnabled = true,
+            healthStatus = app.arsumind.android.domain.ModelHealthStatus.WORKING
         )
         val cA = freeCand("alpha/model:free")
         val cB = freeCand("zeta/model:free")

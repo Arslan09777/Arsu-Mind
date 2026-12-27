@@ -91,25 +91,27 @@ class ModelHealthTester(private val repo: ArsuRepository) {
             )
         }
         val ev = candidate.costEvidence
-        if (ev == null) {
-            return@withContext SingleModelTestOutcome(
-                candidate.providerId, candidate.modelId, ModelHealthStatus.PRICING_APPROVAL_REQUIRED,
-                null, null, "Pricing unknown. Refresh or review access."
-            )
-        }
-        if (ev.status == CostStatus.PAID || ev.status == CostStatus.UNKNOWN) {
-            return@withContext SingleModelTestOutcome(
-                candidate.providerId, candidate.modelId, ModelHealthStatus.PRICING_APPROVAL_REQUIRED,
-                null, null, "Skipped paid/unknown model to protect billing."
-            )
-        }
-        if (ev.status == CostStatus.LIMITED_FREE && !ev.hardStopVerified &&
-            !candidate.userApprovedLimitedFree && !allowUnapprovedLimitedFree
-        ) {
-            return@withContext SingleModelTestOutcome(
-                candidate.providerId, candidate.modelId, ModelHealthStatus.PRICING_APPROVAL_REQUIRED,
-                null, null, "Limited free model needs access approval first."
-            )
+        if (!candidate.providerType.isCustom) {
+            if (ev == null) {
+                return@withContext SingleModelTestOutcome(
+                    candidate.providerId, candidate.modelId, ModelHealthStatus.PRICING_APPROVAL_REQUIRED,
+                    null, null, "Pricing unknown. Refresh or review access."
+                )
+            }
+            if (ev.status == CostStatus.PAID || ev.status == CostStatus.UNKNOWN) {
+                return@withContext SingleModelTestOutcome(
+                    candidate.providerId, candidate.modelId, ModelHealthStatus.PRICING_APPROVAL_REQUIRED,
+                    null, null, "Skipped paid/unknown model to protect billing."
+                )
+            }
+            if (ev.status == CostStatus.LIMITED_FREE && !ev.hardStopVerified &&
+                !candidate.userApprovedLimitedFree && !allowUnapprovedLimitedFree
+            ) {
+                return@withContext SingleModelTestOutcome(
+                    candidate.providerId, candidate.modelId, ModelHealthStatus.PRICING_APPROVAL_REQUIRED,
+                    null, null, "Limited free model needs access approval first."
+                )
+            }
         }
 
         val apiKey = if (candidate.providerType.requiresApiKey && !candidate.providerType.isFake) {
@@ -142,7 +144,7 @@ class ModelHealthTester(private val repo: ArsuRepository) {
                     ),
                     apiKey = apiKey,
                     modelId = candidate.modelId,
-                    messages = listOf(ChatTurnMessage(MessageRole.USER, "Reply only with OK.")),
+                    messages = listOf(ChatTurnMessage(MessageRole.USER, "Reply with OK")),
                     maxOutputTokens = 32,
                     temperature = 0.0
                 )
@@ -182,6 +184,10 @@ class ModelHealthTester(private val repo: ArsuRepository) {
             err.kind == ApiErrorKind.UNAUTHORIZED_401 -> SingleModelTestOutcome(
                 candidate.providerId, candidate.modelId, ModelHealthStatus.INVALID_CREDENTIALS,
                 finalLatency, firstToken, err.safeMessage, pauseProviderQueue = true
+            )
+            err.httpCode == 402 -> SingleModelTestOutcome(
+                candidate.providerId, candidate.modelId, ModelHealthStatus.PRICING_APPROVAL_REQUIRED,
+                finalLatency, firstToken, "Payment required (402) — excluded from active models."
             )
             err.kind == ApiErrorKind.FORBIDDEN_403 -> SingleModelTestOutcome(
                 candidate.providerId, candidate.modelId, ModelHealthStatus.ACCESS_DENIED,
@@ -228,20 +234,44 @@ class ModelHealthTester(private val repo: ArsuRepository) {
                 supportsStructured = candidate.capabilities.supportsStructuredOutput,
                 supportsTools = candidate.capabilities.supportsToolCalling
             )
+            // Promote verified WORKING models into My Models automatically (if not manually hidden).
+            if (outcome.healthStatus == ModelHealthStatus.WORKING && !candidate.isHidden) {
+                repo.db.modelDao().setInMyModels(candidate.providerId, candidate.modelId, true)
+            } else if (outcome.healthStatus == ModelHealthStatus.DEPRECATED ||
+                outcome.healthStatus == ModelHealthStatus.FAILED ||
+                outcome.healthStatus == ModelHealthStatus.ACCESS_DENIED ||
+                outcome.healthStatus == ModelHealthStatus.PRICING_APPROVAL_REQUIRED
+            ) {
+                repo.db.modelDao().setInMyModels(candidate.providerId, candidate.modelId, false)
+            }
         }
         outcome
     }
 
     suspend fun runQueue(
         candidates: List<RouteCandidate>,
-        allowUnapprovedLimitedFree: Boolean = false
+        allowUnapprovedLimitedFree: Boolean = false,
+        includeDeprecated: Boolean = false,
+        maxBudget: Int? = null
     ) = withContext(Dispatchers.IO) {
         cancelled = false
         paused = false
-        val unique = candidates
+        val filtered = candidates
             .distinctBy { "${it.providerId}:${it.modelId}" }
-            .filter { it.capabilities.isChatCompatible && !it.isRetired }
-            .sortedBy { if (it.healthStatus == ModelHealthStatus.NOT_TESTED) 0 else 1 }
+            .filter {
+                it.capabilities.isChatCompatible &&
+                    !it.isRetired &&
+                    (includeDeprecated || it.healthStatus != ModelHealthStatus.DEPRECATED)
+            }
+            .sortedBy {
+                when (it.healthStatus) {
+                    ModelHealthStatus.NOT_TESTED -> 0
+                    ModelHealthStatus.TEMP_UNAVAILABLE -> 1
+                    ModelHealthStatus.RATE_LIMITED -> 2
+                    else -> 3
+                }
+            }
+        val unique = if (maxBudget != null && maxBudget > 0) filtered.take(maxBudget) else filtered
 
         if (unique.isEmpty()) {
             _progress.value = ModelTestProgress(isRunning = false, lastSummary = "No eligible chat models to test.")

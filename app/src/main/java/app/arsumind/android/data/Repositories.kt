@@ -373,10 +373,16 @@ class ArsuRepository(
                 keyFingerprint = fingerprint
             )
 
+            val endpointChanged = prevProvider != null &&
+                !prevProvider.baseUrl.equals(cleanUrl, ignoreCase = true)
+            val keyReplaced = existingCred != null && trimmedKey.isNotEmpty()
             db.withTransaction {
                 // Uses Room @Upsert (ON CONFLICT DO UPDATE), never DELETE+INSERT.
                 db.providerDao().upsert(provider)
                 db.credentialDao().upsert(cred)
+                if (endpointChanged || keyReplaced) {
+                    db.modelDao().resetHealthForProvider(targetProviderId)
+                }
                 if (testedResult != null && testedResult.models.isNotEmpty()) {
                     persistDiscoveredModels(provider, testedResult.models, now)
                 }
@@ -543,7 +549,8 @@ class ArsuRepository(
                 failureCount = prev?.failureCount ?: 0,
                 isHidden = prev?.isHidden ?: false,
                 isPinned = prev?.isPinned ?: false,
-                inMyModels = prev?.inMyModels ?: m.capabilities.isChatCompatible,
+                // Never populate My Models directly from raw provider catalogue: require passing inference test.
+                inMyModels = prev?.inMyModels ?: (prev?.healthStatus == "WORKING"),
                 allowInAuto = prev?.allowInAuto ?: m.capabilities.isChatCompatible,
                 customDisplayName = prev?.customDisplayName,
                 capabilitiesCsv = capsCsv,
@@ -559,6 +566,26 @@ class ArsuRepository(
         }
         // Targeted UPDATE prevents ON DELETE CASCADE on credentials & models!
         db.providerDao().updateLastSync(prov.id, now)
+    }
+
+    suspend fun markModelWorkingFromChat(
+        providerId: String,
+        modelId: String,
+        latencyMs: Long?,
+        firstTokenMs: Long?
+    ) = withContext(Dispatchers.IO) {
+        db.modelDao().markWorkingFromChat(
+            providerId = providerId,
+            modelId = modelId,
+            testedAt = System.currentTimeMillis(),
+            latencyMs = latencyMs,
+            firstTokenMs = firstTokenMs
+        )
+    }
+
+    suspend fun cleanNonWorkingModels(providerId: String? = null) = withContext(Dispatchers.IO) {
+        if (providerId != null) db.modelDao().cleanNonWorkingModels(providerId)
+        else db.modelDao().cleanAllNonWorkingModels()
     }
 
     suspend fun addManualModel(

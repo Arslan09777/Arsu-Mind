@@ -99,10 +99,7 @@ object CostPolicyGate {
         if (ctx.isAutoMode && ctx.policy.selectedModelsOnlyRouting && !candidate.inMyModels && !candidate.providerType.isFake) {
             return GateDecision.Deny(DenyReason.NOT_ALLOWED_IN_AUTO, "Model is not in My Models.")
         }
-        if (ctx.isAutoMode && ctx.policy.showWorkingModelsOnly &&
-            candidate.healthStatus != ModelHealthStatus.WORKING &&
-            !candidate.providerType.isFake
-        ) {
+        if (ctx.isAutoMode && candidate.healthStatus != ModelHealthStatus.WORKING && !candidate.providerType.isFake) {
             return GateDecision.Deny(DenyReason.NOT_ALLOWED_IN_AUTO, "Model has not passed working health test yet.")
         }
 
@@ -134,6 +131,16 @@ object CostPolicyGate {
         // 5. Local / fake demo shortcut (never sends network traffic).
         if (candidate.providerType.isFake) {
             return GateDecision.Allow(candidate, CostStatus.LOCAL)
+        }
+
+        // 5b. Custom APIs are user-managed: never block purely because pricing metadata is missing.
+        if (candidate.providerType.isCustom) {
+            val evStatus = candidate.costEvidence?.status ?: CostStatus.UNKNOWN
+            return if (evStatus == CostStatus.PAID && !ctx.policy.allowPaidModels && ctx.strictFreeEnabled) {
+                GateDecision.Deny(DenyReason.PAID_BLOCKED_STRICT_FREE, "Paid model blocked by Strict Free policy.", CostStatus.PAID)
+            } else {
+                GateDecision.Allow(candidate, if (evStatus == CostStatus.UNKNOWN) CostStatus.LOCAL else evStatus)
+            }
         }
 
         // 6. Cost evidence verification & freshness (max 24h or provider expiry).

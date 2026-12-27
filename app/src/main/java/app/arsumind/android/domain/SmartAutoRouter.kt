@@ -29,6 +29,10 @@ object SmartAutoRouter {
         val eligible = candidates.filter { c ->
             val routeKey = routeKey(c)
             if (routeKey in excludedRouteKeys) return@filter false
+            if (!c.providerType.isFake) {
+                if (c.healthStatus != ModelHealthStatus.WORKING) return@filter false
+                if (c.isHidden || c.isRetired || !c.capabilities.isChatCompatible) return@filter false
+            }
             // Auto mode NEVER allows paid fallback unless user explicitly enabled allowPaidFallback.
             val autoCtx = gateContext.copy(
                 strictFreeEnabled = !gateContext.policy.allowPaidModels,

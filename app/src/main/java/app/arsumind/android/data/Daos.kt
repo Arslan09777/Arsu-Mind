@@ -147,6 +147,34 @@ interface ModelDao {
     @Query("UPDATE models SET isHidden = 0 WHERE isRetired = 0")
     suspend fun restoreAllHidden()
 
+    @Query(
+        "UPDATE models SET healthStatus = 'NOT_TESTED', lastTestedMillis = NULL, lastTestError = '', inMyModels = 0 " +
+            "WHERE providerId = :providerId"
+    )
+    suspend fun resetHealthForProvider(providerId: String)
+
+    @Query(
+        "UPDATE models SET healthStatus = 'WORKING', lastTestedMillis = :testedAt, lastTestError = '', " +
+            "lastLatencyMs = :latencyMs, lastFirstTokenMs = :firstTokenMs, successCount = successCount + 1, " +
+            "inMyModels = CASE WHEN isHidden = 0 THEN 1 ELSE inMyModels END " +
+            "WHERE providerId = :providerId AND modelId = :modelId"
+    )
+    suspend fun markWorkingFromChat(
+        providerId: String,
+        modelId: String,
+        testedAt: Long,
+        latencyMs: Long?,
+        firstTokenMs: Long?
+    )
+
+    @Query(
+        "UPDATE models SET inMyModels = 0 WHERE providerId = :providerId AND healthStatus != 'WORKING'"
+    )
+    suspend fun cleanNonWorkingModels(providerId: String)
+
+    @Query("UPDATE models SET inMyModels = 0 WHERE healthStatus != 'WORKING'")
+    suspend fun cleanAllNonWorkingModels()
+
     @Query("DELETE FROM models WHERE providerId = :providerId AND modelId = :modelId")
     suspend fun deleteLocalModel(providerId: String, modelId: String)
 

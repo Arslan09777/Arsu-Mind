@@ -171,10 +171,12 @@ fun ModelPickerBottomSheet(
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     listOf(
-                        "all" to s.filterAll,
-                        "free" to s.filterFree,
+                        "all" to "All Working",
+                        "fav" to s.filterFavorites,
                         "vision" to s.filterVision,
-                        "fav" to s.filterFavorites
+                        "coding" to "Coding",
+                        "reasoning" to "Reasoning",
+                        "custom" to "Custom"
                     ).forEach { (id, label) ->
                         FilterChip(
                             selected = filterMode == id,
@@ -188,21 +190,16 @@ fun ModelPickerBottomSheet(
                     }
                 }
 
-                val filtered = candidates.filter { c ->
-                    val q = searchQuery.trim().lowercase()
-                    val matchQ = q.isEmpty() ||
-                        c.modelDisplayName.lowercase().contains(q) ||
-                        c.modelId.lowercase().contains(q) ||
-                        c.providerName.lowercase().contains(q)
-                    val status = c.costEvidence?.status ?: CostStatus.UNKNOWN
-                    val matchFilter = when (filterMode) {
-                        "free" -> status == CostStatus.VERIFIED_FREE || status == CostStatus.LOCAL ||
-                            (status == CostStatus.LIMITED_FREE && c.costEvidence?.hardStopVerified == true)
-                        "vision" -> c.capabilities.supportsVision
-                        "fav" -> c.isFavorite
-                        else -> true
-                    }
-                    matchQ && matchFilter
+                // STRICT WORKING MODELS ONLY: never show untested, failed, hidden, deprecated, or non-chat models.
+                val filtered = remember(candidates, filterMode, searchQuery, strictFreeEnabled) {
+                    app.arsumind.android.domain.ModelSelectorFilter.filterWorkingModels(
+                        candidates = candidates,
+                        filter = filterMode,
+                        searchQuery = searchQuery,
+                        policy = app.arsumind.android.domain.ModelAccessPolicy(
+                            allowPaidModels = !strictFreeEnabled
+                        )
+                    )
                 }
 
                 if (filtered.isEmpty()) {
@@ -210,7 +207,11 @@ fun ModelPickerBottomSheet(
                         modifier = Modifier.fillMaxWidth().padding(vertical = 20.dp),
                         horizontalAlignment = Alignment.CenterHorizontally
                     ) {
-                        Text(s.noFreeModel, style = ArsuType.button, color = colors.secondaryText)
+                        Text(
+                            text = if (candidates.isEmpty()) s.noFreeModel else "No verified working models yet. Test models first.",
+                            style = ArsuType.button,
+                            color = colors.secondaryText
+                        )
                         Spacer(Modifier.height(8.dp))
                         TextButton(onClick = {
                             onDismiss()
@@ -248,7 +249,7 @@ fun ModelPickerBottomSheet(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .clickable {
-                                        if (allowed || !strictFreeEnabled && costStatus == CostStatus.PAID) {
+                                        if (allowed || (!strictFreeEnabled && costStatus == CostStatus.PAID) || c.providerType.isCustom) {
                                             onSelectManual(c)
                                         } else if (decision is GateDecision.Deny) {
                                             disabledReasonDialog = c.modelDisplayName to decision.detail

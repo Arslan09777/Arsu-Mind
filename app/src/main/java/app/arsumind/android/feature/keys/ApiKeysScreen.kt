@@ -53,6 +53,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -72,7 +73,11 @@ import app.arsumind.android.core.design.ArsuType
 import app.arsumind.android.core.design.ProviderAvatar
 import app.arsumind.android.data.CredentialEntity
 import app.arsumind.android.domain.CredentialStatus
+import app.arsumind.android.domain.ModelHealthStatus
+import app.arsumind.android.domain.ModelSelectorFilter
+import app.arsumind.android.domain.ModelTestProgress
 import app.arsumind.android.domain.ProviderType
+import kotlinx.coroutines.launch
 import java.text.DateFormat
 import java.util.Date
 
@@ -111,7 +116,14 @@ fun ApiKeysScreen(
     val uiState by viewModel.uiState.collectAsState()
     val credentials by (repo?.credentials?.collectAsState(initial = emptyList()) ?: remember { mutableStateOf(emptyList()) })
     val providers by (repo?.providers?.collectAsState(initial = emptyList()) ?: remember { mutableStateOf(emptyList()) })
+    val models by (repo?.models?.collectAsState(initial = emptyList()) ?: remember { mutableStateOf(emptyList()) })
+    val evidence by (repo?.costEvidence?.collectAsState(initial = emptyList()) ?: remember { mutableStateOf(emptyList()) })
+    val candidates by (repo?.observeAllRouteCandidates()?.collectAsState(initial = emptyList()) ?: remember { mutableStateOf(emptyList()) })
+    val policy by container.modelAccessPolicy.collectAsState()
+    val testProgress by (repo?.modelHealthTester?.progress?.collectAsState() ?: remember { mutableStateOf(ModelTestProgress()) })
+    val scope = rememberCoroutineScope()
     val provMap = remember(providers) { providers.associateBy { it.id } }
+    val evMap = remember(evidence) { evidence.associateBy { it.id } }
 
     var deletingCred by remember { mutableStateOf<CredentialEntity?>(null) }
 
@@ -230,6 +242,107 @@ fun ApiKeysScreen(
                                         style = ArsuType.metadata,
                                         color = colors.secondaryText
                                     )
+                                }
+
+                                val provStats = remember(models, evMap, cred.providerId) {
+                                    ModelSelectorFilter.computeProviderTestStats(
+                                        providerId = cred.providerId,
+                                        providerName = prov?.name ?: type.displayName,
+                                        models = models,
+                                        evidenceMap = evMap,
+                                        isCustomProvider = type.isCustom
+                                    )
+                                }
+                                if (provStats.totalDiscovered > 0) {
+                                    Surface(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        shape = RoundedCornerShape(12.dp),
+                                        color = colors.canvas,
+                                        border = BorderStroke(1.dp, colors.divider)
+                                    ) {
+                                        Column(
+                                            modifier = Modifier.padding(10.dp),
+                                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                                        ) {
+                                            Text(
+                                                text = "${provStats.totalDiscovered} discovered · ${provStats.eligibleModels} eligible · ${provStats.workingCount} working",
+                                                style = ArsuType.metadata,
+                                                color = colors.freeSuccess
+                                            )
+                                            Text(
+                                                text = "${provStats.failedCount} failed · ${provStats.rateLimitedCount + provStats.tempUnavailableCount} temp unavail · ${provStats.remainingTests} remaining",
+                                                style = ArsuType.metadata,
+                                                color = colors.secondaryText
+                                            )
+                                            Row(
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                TextButton(
+                                                    enabled = !testProgress.isRunning,
+                                                    onClick = {
+                                                        val eligible = candidates.filter {
+                                                            it.providerId == cred.providerId && !it.isHidden && !it.isRetired && it.capabilities.isChatCompatible
+                                                        }
+                                                        scope.launch {
+                                                            repo?.modelHealthTester?.runQueue(
+                                                                eligible,
+                                                                allowUnapprovedLimitedFree = policy.enableLimitedFreeModels || type.isCustom
+                                                            )
+                                                        }
+                                                    },
+                                                    contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 6.dp, vertical = 0.dp)
+                                                ) {
+                                                    Text("Test Eligible", style = ArsuType.metadata, color = colors.cyanFocus)
+                                                }
+                                                TextButton(
+                                                    enabled = !testProgress.isRunning,
+                                                    onClick = {
+                                                        val failed = candidates.filter {
+                                                            it.providerId == cred.providerId && !it.isHidden && !it.isRetired &&
+                                                                it.healthStatus in setOf(
+                                                                    ModelHealthStatus.FAILED,
+                                                                    ModelHealthStatus.RATE_LIMITED,
+                                                                    ModelHealthStatus.TEMP_UNAVAILABLE,
+                                                                    ModelHealthStatus.ACCESS_DENIED
+                                                                )
+                                                        }
+                                                        scope.launch {
+                                                            repo?.modelHealthTester?.runQueue(
+                                                                failed,
+                                                                allowUnapprovedLimitedFree = policy.enableLimitedFreeModels || type.isCustom
+                                                            )
+                                                        }
+                                                    },
+                                                    contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 6.dp, vertical = 0.dp)
+                                                ) {
+                                                    Text("Retest Failed", style = ArsuType.metadata, color = colors.limitedWarning)
+                                                }
+                                                TextButton(
+                                                    onClick = {
+                                                        scope.launch {
+                                                            repo?.cleanNonWorkingModels(cred.providerId)
+                                                            snackbar.showSnackbar("Cleaned non-working models.")
+                                                        }
+                                                    },
+                                                    contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 6.dp, vertical = 0.dp)
+                                                ) {
+                                                    Text("Clean", style = ArsuType.metadata, color = colors.secondaryText)
+                                                }
+                                                if (testProgress.isRunning) {
+                                                    TextButton(
+                                                        onClick = {
+                                                            if (testProgress.isPaused) repo?.modelHealthTester?.resume()
+                                                            else repo?.modelHealthTester?.pause()
+                                                        },
+                                                        contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 6.dp, vertical = 0.dp)
+                                                    ) {
+                                                        Text(if (testProgress.isPaused) "Resume" else "Pause", style = ArsuType.metadata, color = colors.primary)
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
 
                                 Row(
