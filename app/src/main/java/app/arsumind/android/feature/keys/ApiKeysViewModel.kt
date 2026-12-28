@@ -515,9 +515,47 @@ class ApiKeysViewModel(
         val draft = state.editorDraft
         val enteredKey = draft.apiKeyInput.trim()
 
-        // If editing an existing saved key with no replacement typed, test the SAVED key without modifying it.
+        // If editing an existing saved key with no replacement typed, test the SAVED key without modifying it
+        // and mirror loading/result state directly into the open editor dialog.
         if (enteredKey.isEmpty() && draft.existingCredentialId != null && !draft.isHostChanged) {
-            testSavedCredential(draft.existingCredentialId)
+            val savedCredId = draft.existingCredentialId
+            val seq = ++editorTestSeq
+            editorTestJob?.cancel()
+            _uiState.update {
+                it.copy(
+                    isEditorTesting = true,
+                    editorSaveError = null,
+                    editorDraft = it.editorDraft.copy(
+                        testBadge = KeyTestBadge.TESTING,
+                        testMessage = "",
+                        validationError = null
+                    )
+                )
+            }
+            editorTestJob = viewModelScope.launch {
+                val result = try {
+                    ops.testSaved(savedCredId)
+                } catch (e: Exception) {
+                    AuthTestResult(
+                        status = CredentialStatus.NETWORK_ERROR,
+                        note = LogRedactor.redact(e.message ?: "Connection failed.")
+                    )
+                }
+                _uiState.update { s ->
+                    if (!s.isEditorOpen || seq != editorTestSeq || s.editorDraft.existingCredentialId != savedCredId) {
+                        return@update s
+                    }
+                    val msg = LogRedactor.redact(result.note.ifBlank { result.error?.safeMessage.orEmpty() })
+                    s.copy(
+                        isEditorTesting = false,
+                        editorDraft = s.editorDraft.copy(
+                            testBadge = result.status.toTestBadge(),
+                            testMessage = msg,
+                            lastTestResult = result
+                        )
+                    )
+                }
+            }
             return
         }
         if (enteredKey.isEmpty()) {

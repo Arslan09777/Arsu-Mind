@@ -103,7 +103,10 @@ fun SettingsScreen(
         if (uri != null && bytes != null) {
             scope.launch {
                 runCatching {
-                    context.contentResolver.openOutputStream(uri)?.use { it.write(bytes) }
+                    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                        context.contentResolver.openOutputStream(uri)?.use { it.write(bytes) }
+                            ?: error("Cannot open output stream")
+                    }
                 }.onSuccess {
                     snackbar.showSnackbar(s.backupComplete)
                 }.onFailure {
@@ -119,7 +122,9 @@ fun SettingsScreen(
         if (uri != null) {
             scope.launch {
                 val bytes = runCatching {
-                    context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                        context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                    }
                 }.getOrNull()
                 if (bytes != null) {
                     showRestorePassDialog = bytes
@@ -263,10 +268,15 @@ fun SettingsScreen(
 
             // Storage & Diagnostics
             SettingsCard(title = s.settingStorage) {
-                val encBytes = remember { container.attachmentStore.totalEncryptedBytes() }
+                var encBytes by remember { mutableStateOf(0L) }
                 var tempCacheBytes by remember { mutableStateOf(0L) }
                 LaunchedEffect(Unit) {
-                    tempCacheBytes = app.arsumind.android.core.storage.CacheManager.cacheSizeBytes(context)
+                    encBytes = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                        container.attachmentStore.totalEncryptedBytes()
+                    }
+                    tempCacheBytes = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                        app.arsumind.android.core.storage.CacheManager.cacheSizeBytes(context)
+                    }
                 }
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(
@@ -383,12 +393,17 @@ fun SettingsScreen(
                         return@TextButton
                     }
                     scope.launch {
-                        val res = container.backupService?.createEncryptedBackup(pass, includeImgs)
-                        res?.onSuccess { bytes ->
+                        val svc = container.backupService
+                        if (svc == null) {
+                            err = "Backup service is not ready yet. Try again."
+                            return@launch
+                        }
+                        val res = svc.createEncryptedBackup(pass, includeImgs)
+                        res.onSuccess { bytes ->
                             showBackupDialog = false
                             pendingBackupBytes = bytes
                             createBackupDoc.launch("ARSU-Mind-Backup-${System.currentTimeMillis()}.arsubak")
-                        }?.onFailure { e ->
+                        }.onFailure { e ->
                             err = e.message ?: "Backup failed"
                         }
                     }
@@ -423,11 +438,16 @@ fun SettingsScreen(
             confirmButton = {
                 TextButton(onClick = {
                     scope.launch {
-                        val res = container.backupService?.stageAndVerifyBackup(bytes, pass)
-                        res?.onSuccess { staged ->
+                        val svc = container.backupService
+                        if (svc == null) {
+                            err = "Backup service is not ready yet. Try again."
+                            return@launch
+                        }
+                        val res = svc.stageAndVerifyBackup(bytes, pass)
+                        res.onSuccess { staged ->
                             showRestorePassDialog = null
                             stagedBackup = staged
-                        }?.onFailure {
+                        }.onFailure {
                             err = s.backupWrongPassword
                         }
                     }

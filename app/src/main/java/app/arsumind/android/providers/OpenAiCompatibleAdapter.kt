@@ -230,22 +230,22 @@ class OpenAiCompatibleAdapter(
                         ApiFailureException(ErrorNormalizer.fromHttpStatus(resp.code, body, resp.headers))
                     )
                 }
-                val root = json.parseToJsonElement(body).jsonObject
-                val data = root["data"]?.jsonArray ?: JsonArray(emptyList())
+                val root = json.parseToJsonElement(body) as? JsonObject ?: return@withContext Result.success(emptyList())
+                val data = root["data"] as? JsonArray ?: JsonArray(emptyList())
                 val now = System.currentTimeMillis()
                 val discovered = data.mapNotNull { elem ->
-                    val obj = elem.jsonObject
-                    val id = obj["id"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+                    val obj = elem as? JsonObject ?: return@mapNotNull null
+                    val id = (obj["id"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
                         ?: return@mapNotNull null
                     val caps = getCapabilities(config.providerType, id)
                     if (caps.isEmbeddingOnly) return@mapNotNull null
 
-                    val name = obj["name"]?.jsonPrimitive?.contentOrNull ?: id
-                    val ctx = obj["context_length"]?.jsonPrimitive?.intOrNull
-                        ?: obj["max_model_len"]?.jsonPrimitive?.intOrNull
+                    val name = (obj["name"] as? JsonPrimitive)?.contentOrNull ?: id
+                    val ctx = (obj["context_length"] as? JsonPrimitive)?.intOrNull
+                        ?: (obj["max_model_len"] as? JsonPrimitive)?.intOrNull
                         ?: defaultContextLimit(config.providerType, id)
 
-                    val pricingObj = obj["pricing"]?.jsonObject
+                    val pricingObj = obj["pricing"] as? JsonObject
                     val hint = pricingObj?.let { p ->
                         val extraKeys = listOf(
                             "image", "image_output", "image_token",
@@ -253,32 +253,36 @@ class OpenAiCompatibleAdapter(
                             "request", "web_search", "internal_reasoning",
                             "input_cache_read", "input_cache_write", "input_cache_write_1h"
                         )
-                        val promptP = p["prompt"]?.jsonPrimitive?.contentOrNull?.toDoubleOrNull()
-                            ?: p["prompt"]?.jsonPrimitive?.doubleOrNull
-                        val completionP = p["completion"]?.jsonPrimitive?.contentOrNull?.toDoubleOrNull()
-                            ?: p["completion"]?.jsonPrimitive?.doubleOrNull
+                        val promptPrim = p["prompt"] as? JsonPrimitive
+                        val promptP = promptPrim?.contentOrNull?.toDoubleOrNull()
+                            ?: promptPrim?.doubleOrNull
+                        val compPrim = p["completion"] as? JsonPrimitive
+                        val completionP = compPrim?.contentOrNull?.toDoubleOrNull()
+                            ?: compPrim?.doubleOrNull
                         val extraVals = extraKeys.mapNotNull { k ->
-                            val prim = p[k]?.jsonPrimitive
+                            val prim = p[k] as? JsonPrimitive
                             prim?.contentOrNull?.toDoubleOrNull() ?: prim?.doubleOrNull
                         }
                         val hasNegative = (promptP != null && promptP < 0.0) ||
                             (completionP != null && completionP < 0.0) ||
                             extraVals.any { it < 0.0 }
                         val hasExtras = extraVals.any { it > 0.0 }
+                        val imgPrim = p["image"] as? JsonPrimitive
+                        val reqPrim = p["request"] as? JsonPrimitive
                         CostHint(
                             promptPricePerToken = promptP,
                             completionPricePerToken = completionP,
-                            imagePrice = p["image"]?.jsonPrimitive?.contentOrNull?.toDoubleOrNull()
-                                ?: p["image"]?.jsonPrimitive?.doubleOrNull,
-                            requestPrice = p["request"]?.jsonPrimitive?.contentOrNull?.toDoubleOrNull()
-                                ?: p["request"]?.jsonPrimitive?.doubleOrNull,
+                            imagePrice = imgPrim?.contentOrNull?.toDoubleOrNull()
+                                ?: imgPrim?.doubleOrNull,
+                            requestPrice = reqPrim?.contentOrNull?.toDoubleOrNull()
+                                ?: reqPrim?.doubleOrNull,
                             hasPaidExtras = hasExtras,
                             hasNegativePrice = hasNegative,
                             source = "provider_models_api"
                         )
                     }
                     // Only check INPUT side of architecture.modality (e.g. "text+image->text"), NOT output side ("text->text+image")!
-                    val modality = obj["architecture"]?.jsonObject?.get("modality")?.jsonPrimitive?.contentOrNull.orEmpty()
+                    val modality = ((obj["architecture"] as? JsonObject)?.get("modality") as? JsonPrimitive)?.contentOrNull.orEmpty()
                     val inputModality = modality.substringBefore("->")
                     val finalCaps = if (inputModality.contains("image", ignoreCase = true)) {
                         caps.copy(supportsVision = true)
@@ -639,11 +643,11 @@ class OpenAiCompatibleAdapter(
                                 ?: return@parseStream true
 
                             // Mid-stream error payload check (e.g. OpenRouter SSE error object)
-                            parsed["error"]?.let { errElem ->
-                                val msg = if (errElem is JsonObject) {
-                                    errElem["message"]?.jsonPrimitive?.contentOrNull
-                                } else {
-                                    errElem.jsonPrimitive.contentOrNull
+                            parsed["error"]?.takeUnless { it is kotlinx.serialization.json.JsonNull }?.let { errElem ->
+                                val msg = when (errElem) {
+                                    is JsonObject -> (errElem["message"] as? JsonPrimitive)?.contentOrNull
+                                    is JsonPrimitive -> errElem.contentOrNull
+                                    else -> null
                                 }
                                 emittedFailure = true
                                 trySend(
@@ -654,8 +658,8 @@ class OpenAiCompatibleAdapter(
                                 return@parseStream false
                             }
 
-                            parsed["choices"]?.jsonArray?.firstOrNull()?.jsonObject?.let { choice ->
-                                choice["finish_reason"]?.jsonPrimitive?.contentOrNull?.let { fr ->
+                            ((parsed["choices"] as? JsonArray)?.firstOrNull() as? JsonObject)?.let { choice ->
+                                (choice["finish_reason"] as? JsonPrimitive)?.contentOrNull?.let { fr ->
                                     if (fr != "null" && fr.isNotBlank()) finishReason = fr
                                     if (fr == "content_filter") {
                                         emittedFailure = true
@@ -670,14 +674,14 @@ class OpenAiCompatibleAdapter(
                                         return@parseStream false
                                     }
                                 }
-                                val deltaContent = choice["delta"]?.jsonObject?.get("content")?.jsonPrimitive?.contentOrNull
+                                val deltaContent = ((choice["delta"] as? JsonObject)?.get("content") as? JsonPrimitive)?.contentOrNull
                                 if (!deltaContent.isNullOrEmpty()) {
                                     if (firstTokenAt == null) firstTokenAt = System.currentTimeMillis()
                                     trySend(StreamEvent.Delta(deltaContent))
                                 }
                             }
 
-                            parsed["usage"]?.jsonObject?.let { usageObj ->
+                            (parsed["usage"] as? JsonObject)?.let { usageObj ->
                                 val u = parseUsageObject(usageObj)
                                 trySend(StreamEvent.Usage(u))
                             }

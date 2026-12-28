@@ -33,9 +33,10 @@ object SmartAutoRouter {
                 if (c.healthStatus != ModelHealthStatus.WORKING) return@filter false
                 if (c.isHidden || c.isRetired || !c.capabilities.isChatCompatible) return@filter false
             }
-            // Auto mode NEVER allows paid fallback unless user explicitly enabled allowPaidFallback.
+            // Auto mode NEVER allows paid fallback unless user explicitly enabled allowPaidFallback
+            // and Strict Free mode is OFF for the current session.
             val autoCtx = gateContext.copy(
-                strictFreeEnabled = !gateContext.policy.allowPaidModels,
+                strictFreeEnabled = gateContext.strictFreeEnabled,
                 isAutoMode = true
             )
             CostPolicyGate.evaluate(c, autoCtx) is GateDecision.Allow

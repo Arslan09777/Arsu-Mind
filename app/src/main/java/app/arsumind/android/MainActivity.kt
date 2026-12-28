@@ -178,6 +178,21 @@ class MainActivity : FragmentActivity() {
                 themeMode = currentPrefs?.themeMode ?: app.arsumind.android.core.design.ThemeMode.MIDNIGHT,
                 language = lang
             ) {
+                val isDark = ArsuTheme.colors.isDark
+                LaunchedEffect(isDark) {
+                    enableEdgeToEdge(
+                        statusBarStyle = if (isDark) {
+                            androidx.activity.SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
+                        } else {
+                            androidx.activity.SystemBarStyle.light(android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT)
+                        },
+                        navigationBarStyle = if (isDark) {
+                            androidx.activity.SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
+                        } else {
+                            androidx.activity.SystemBarStyle.light(android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT)
+                        }
+                    )
+                }
                 when {
                     currentPrefs == null -> {
                         Box(
@@ -200,14 +215,17 @@ class MainActivity : FragmentActivity() {
                     isLocked -> {
                         val lockTitle = ArsuTheme.strings.lockScreenTitle
                         val lockSubtitle = ArsuTheme.strings.lockScreenSubtitle
+                        var lockError by remember { mutableStateOf<String?>(null) }
                         AppLockScreen(
+                            errorMessage = lockError,
                             onUnlockClick = {
+                                lockError = null
                                 container.appLockManager.promptUnlock(
                                     activity = this@MainActivity,
                                     title = lockTitle,
                                     subtitle = lockSubtitle,
-                                    onSuccess = {},
-                                    onError = {}
+                                    onSuccess = { lockError = null },
+                                    onError = { msg -> lockError = msg }
                                 )
                             }
                         )
@@ -613,13 +631,18 @@ private fun ChatHistoryRow(title: String, pinned: Boolean, onClick: () -> Unit) 
 }
 
 @Composable
-private fun AppLockScreen(onUnlockClick: () -> Unit) {
+private fun AppLockScreen(
+    errorMessage: String? = null,
+    onUnlockClick: () -> Unit
+) {
     val colors = ArsuTheme.colors
     val s = ArsuTheme.strings
     Column(
         modifier = Modifier
             .fillMaxSize()
             .background(colors.canvas)
+            .statusBarsPadding()
+            .navigationBarsPadding()
             .padding(32.dp),
         verticalArrangement = Arrangement.Center,
         horizontalAlignment = Alignment.CenterHorizontally
@@ -629,6 +652,10 @@ private fun AppLockScreen(onUnlockClick: () -> Unit) {
         Text(s.lockScreenTitle, style = ArsuType.screenTitle, color = colors.primaryText, textAlign = TextAlign.Center)
         Spacer(Modifier.height(8.dp))
         Text(s.lockScreenSubtitle, style = ArsuType.metadata.copy(fontSize = 14.sp), color = colors.secondaryText, textAlign = TextAlign.Center)
+        errorMessage?.takeIf { it.isNotBlank() }?.let { err ->
+            Spacer(Modifier.height(12.dp))
+            Text(err, style = ArsuType.metadata, color = colors.errorBlocked, textAlign = TextAlign.Center)
+        }
         Spacer(Modifier.height(24.dp))
         ArsuPrimaryButton(
             text = s.unlockBtn,
@@ -646,6 +673,8 @@ private fun KeystoreRecoveryScreen(onResetVault: () -> Unit) {
         modifier = Modifier
             .fillMaxSize()
             .background(colors.canvas)
+            .statusBarsPadding()
+            .navigationBarsPadding()
             .padding(32.dp),
         verticalArrangement = Arrangement.Center,
         horizontalAlignment = Alignment.CenterHorizontally

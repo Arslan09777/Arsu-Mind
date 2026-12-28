@@ -22,9 +22,9 @@ class AttachmentStore(
     private val context: Context,
     private val vault: KeystoreVault
 ) {
-    private val storeDir = File(context.filesDir, "attachments_enc").apply { mkdirs() }
-    private val tempDir = File(context.cacheDir, "temp_attachments").apply { mkdirs() }
-    val cameraDir = File(context.cacheDir, "camera_tmp").apply { mkdirs() }
+    private val storeDir by lazy { File(context.filesDir, "attachments_enc").apply { mkdirs() } }
+    private val tempDir by lazy { File(context.cacheDir, "temp_attachments").apply { mkdirs() } }
+    val cameraDir by lazy { File(context.cacheDir, "camera_tmp").apply { mkdirs() } }
 
     fun importAndEncryptImage(uri: Uri, temporary: Boolean): Result<ChatAttachmentInput> {
         return runCatching {
@@ -68,18 +68,25 @@ class AttachmentStore(
         readDecryptedBytes(ref)?.let { Base64.encodeToString(it, Base64.NO_WRAP) }
 
     fun restoreFromBackup(ref: String, base64Plain: String) {
+        val file = resolveFile(ref) ?: throw IllegalArgumentException("Invalid attachment reference")
+        require(!file.name.startsWith("tmp_")) { "Temporary attachments cannot be restored" }
         val plain = Base64.decode(base64Plain, Base64.NO_WRAP)
         val sealed = vault.encryptBytes(plain)
-        File(storeDir, ref).writeText(sealed, Charsets.UTF_8)
+        file.writeText(sealed, Charsets.UTF_8)
     }
 
     fun deleteRef(ref: String) {
         resolveFile(ref)?.delete()
     }
 
-    fun clearTempAttachments() {
-        tempDir.listFiles()?.forEach { it.delete() }
-        cameraDir.listFiles()?.forEach { it.delete() }
+    fun clearTempAttachments(olderThanMillis: Long? = null) {
+        val cutoff = olderThanMillis?.let { System.currentTimeMillis() - it }
+        tempDir.listFiles()?.forEach { f ->
+            if (cutoff == null || f.lastModified() < cutoff) f.delete()
+        }
+        cameraDir.listFiles()?.forEach { f ->
+            if (cutoff == null || f.lastModified() < cutoff) f.delete()
+        }
     }
 
     fun cleanupOrphans(validRefs: Set<String>): Int {

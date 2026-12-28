@@ -87,16 +87,27 @@ object HostValidator {
         // Check literal IPv4 / IPv6 addresses without performing DNS on arbitrary names.
         if (lower.matches(Regex("""^\d{1,3}(\.\d{1,3}){3}$""")) || lower.contains(':')) {
             return runCatching {
-                val addr = InetAddress.getByName(lower)
-                addr.isAnyLocalAddress ||
-                    addr.isLoopbackAddress ||
-                    addr.isLinkLocalAddress ||
-                    addr.isSiteLocalAddress ||
-                    addr.isMulticastAddress ||
-                    isCarrierGradeNat(addr)
+                isBlockedAddress(InetAddress.getByName(lower))
             }.getOrDefault(true)
         }
         return false
+    }
+
+    fun isBlockedAddress(addr: InetAddress): Boolean {
+        return addr.isAnyLocalAddress ||
+            addr.isLoopbackAddress ||
+            addr.isLinkLocalAddress ||
+            addr.isSiteLocalAddress ||
+            addr.isMulticastAddress ||
+            isCarrierGradeNat(addr) ||
+            isIpv6UniqueLocal(addr)
+    }
+
+    private fun isIpv6UniqueLocal(addr: InetAddress): Boolean {
+        val b = addr.address
+        if (b.size != 16) return false
+        val first = b[0].toInt() and 0xFF
+        return first == 0xFC || first == 0xFD
     }
 
     private fun isCarrierGradeNat(addr: InetAddress): Boolean {

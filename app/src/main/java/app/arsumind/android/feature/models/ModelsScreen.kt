@@ -93,7 +93,8 @@ fun ModelsScreen(
     val evidence by (repo?.costEvidence?.collectAsState(initial = emptyList()) ?: remember { mutableStateOf(emptyList()) })
     val credentials by (repo?.credentials?.collectAsState(initial = emptyList()) ?: remember { mutableStateOf(emptyList()) })
     val providers by (repo?.providers?.collectAsState(initial = emptyList()) ?: remember { mutableStateOf(emptyList()) })
-    val candidates by (repo?.observeAllRouteCandidates()?.collectAsState(initial = emptyList()) ?: remember { mutableStateOf(emptyList()) })
+    val candidatesFlow = remember(repo) { repo?.observeAllRouteCandidates() }
+    val candidates by (candidatesFlow?.collectAsState(initial = emptyList()) ?: remember { mutableStateOf(emptyList()) })
     val policy by container.modelAccessPolicy.collectAsState()
     val testProgress by (repo?.modelHealthTester?.progress?.collectAsState() ?: remember { mutableStateOf(app.arsumind.android.domain.ModelTestProgress()) })
 
@@ -140,7 +141,10 @@ fun ModelsScreen(
             scope.launch { snackbar.showSnackbar("No eligible chat models to test.") }
         } else {
             scope.launch {
-                repo?.modelHealthTester?.runQueue(eligible, allowUnapprovedLimitedFree = policy.enableLimitedFreeModels)
+                repo?.modelHealthTester?.runQueue(
+                    eligible,
+                    allowUnapprovedLimitedFree = true
+                )
             }
         }
     }
@@ -187,9 +191,14 @@ fun ModelsScreen(
         ) {
             // 5 Management Tabs
             val tabs = listOf("My Models", "All", "Favs", "Hidden", "Unavailable")
-            TabRow(selectedTabIndex = tabIndex, containerColor = colors.canvas, contentColor = colors.primaryText) {
+            androidx.compose.material3.ScrollableTabRow(
+                selectedTabIndex = tabIndex,
+                containerColor = colors.canvas,
+                contentColor = colors.primaryText,
+                edgePadding = 4.dp
+            ) {
                 tabs.forEachIndexed { idx, label ->
-                    Tab(selected = tabIndex == idx, onClick = { tabIndex = idx }, text = { Text(label, style = ArsuType.metadata, maxLines = 1) })
+                    Tab(selected = tabIndex == idx, onClick = { tabIndex = idx }, text = { Text(label, style = ArsuType.metadata, maxLines = 1, softWrap = false) })
                 }
             }
 
@@ -386,7 +395,10 @@ fun ModelsScreen(
                                     Text(health.name.replace('_', ' '), style = ArsuType.metadata, color = healthTint)
                                     if (m.supportsVision) Icon(Icons.Rounded.Image, contentDescription = "Vision", tint = colors.cyanFocus, modifier = Modifier.size(15.dp))
                                     if (m.userApprovedLimitedFree) Icon(Icons.Rounded.CheckCircle, contentDescription = "Approved", tint = colors.freeSuccess, modifier = Modifier.size(15.dp))
-                                    m.lastLatencyMs?.let { Text("${it}ms", style = ArsuType.metadata, color = colors.secondaryText) }
+                                    m.lastLatencyMs?.let { ms ->
+                                        val label = if (ms >= 1000L) String.format(java.util.Locale.US, "%.1fs", ms / 1000.0) else "${ms}ms"
+                                        Text(label, style = ArsuType.metadata, color = colors.secondaryText, maxLines = 1, softWrap = false)
+                                    }
                                 }
                                 if (m.lastTestError.isNotBlank()) {
                                     Text(m.lastTestError, style = ArsuType.metadata, color = colors.errorBlocked)

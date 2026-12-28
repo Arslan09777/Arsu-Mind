@@ -1,5 +1,6 @@
 package app.arsumind.android.domain
 
+import androidx.room.withTransaction
 import app.arsumind.android.BuildConfig
 import app.arsumind.android.core.security.BackupCrypto
 import app.arsumind.android.data.ArsuDatabase
@@ -118,6 +119,14 @@ class BackupService(
             require(payload.manifest.formatVersion == BackupCrypto.FORMAT_VERSION) {
                 "Unsupported backup version"
             }
+            val chatIds = payload.chats.map { it.id }.toSet()
+            require(payload.messages.all { it.chatId in chatIds }) {
+                "Backup contains orphaned messages referencing missing chats"
+            }
+            val msgIds = payload.messages.map { it.id }.toSet()
+            require(payload.attachments.all { it.messageId in msgIds }) {
+                "Backup contains orphaned attachments referencing missing messages"
+            }
             val existingIds = db.chatDao().getAllChats().map { it.id }.toSet()
             val dupes = payload.chats.count { it.id in existingIds }
             StagedBackup(payload = payload, duplicateChatIds = dupes)
@@ -130,16 +139,25 @@ class BackupService(
     ): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
             val p = staged.payload
-            if (replaceExisting) {
-                db.chatDao().deleteAll()
+            val writtenRefs = mutableListOf<String>()
+            try {
+                db.withTransaction {
+                    if (replaceExisting) {
+                        db.chatDao().deleteAll()
+                    }
+                    p.chats.forEach { db.chatDao().upsert(it) }
+                    db.messageDao().upsertAll(p.messages)
+                    db.attachmentDao().upsertAll(p.attachments)
+                }
+                p.attachmentBlobsBase64.forEach { (ref, b64) ->
+                    attachmentStore.restoreFromBackup(ref, b64)
+                    writtenRefs.add(ref)
+                }
+                preferencesStore.applySafeSettings(p.safeSettings)
+            } catch (e: Exception) {
+                writtenRefs.forEach { attachmentStore.deleteRef(it) }
+                throw e
             }
-            p.chats.forEach { db.chatDao().upsert(it) }
-            db.messageDao().upsertAll(p.messages)
-            db.attachmentDao().upsertAll(p.attachments)
-            p.attachmentBlobsBase64.forEach { (ref, b64) ->
-                attachmentStore.restoreFromBackup(ref, b64)
-            }
-            preferencesStore.applySafeSettings(p.safeSettings)
         }
     }
 }

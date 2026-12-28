@@ -674,7 +674,8 @@ class ArsuRepository(
     }
 
     suspend fun cleanupOrphanFiles(): Int = withContext(Dispatchers.IO) {
-        attachmentStore.clearTempAttachments()
+        // Only purge stale temp/camera files (> 6 hours old) so active drafts aren't deleted mid-use.
+        attachmentStore.clearTempAttachments(olderThanMillis = 6L * 60L * 60L * 1000L)
         val valid = db.attachmentDao().getAllPrivateRefs().toSet()
         attachmentStore.cleanupOrphans(valid)
     }

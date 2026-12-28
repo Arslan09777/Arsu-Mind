@@ -127,7 +127,9 @@ fun UsageScreen(
                             type = "application/json"
                             putExtra(Intent.EXTRA_TEXT, exported)
                         }
-                        context.startActivity(Intent.createChooser(send, s.exportMetadata))
+                        runCatching {
+                            context.startActivity(Intent.createChooser(send, s.exportMetadata))
+                        }
                     }) {
                         Icon(Icons.Rounded.Share, contentDescription = s.exportMetadata, tint = colors.cyanFocus)
                     }

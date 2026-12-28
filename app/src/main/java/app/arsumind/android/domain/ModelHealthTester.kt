@@ -78,6 +78,7 @@ class ModelHealthTester(private val repo: ArsuRepository) {
 
     private val runnerScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val runningFlag = AtomicBoolean(false)
+    private val runSeq = java.util.concurrent.atomic.AtomicLong(0L)
 
     private val _progress = MutableStateFlow(ModelTestProgress())
     val progress: StateFlow<ModelTestProgress> = _progress.asStateFlow()
@@ -89,7 +90,7 @@ class ModelHealthTester(private val repo: ArsuRepository) {
     private var paused = false
 
     @Volatile
-    private var cancelled = false
+    private var activeRunId: Long = 0L
 
     @Volatile
     private var activeJob: Job? = null
@@ -107,10 +108,11 @@ class ModelHealthTester(private val repo: ArsuRepository) {
     }
 
     fun cancel() {
-        cancelled = true
+        activeRunId = 0L
         paused = false
-        activeJob?.cancel()
+        val job = activeJob
         activeJob = null
+        job?.cancel()
         runningFlag.set(false)
         _progress.update {
             it.copy(
@@ -137,9 +139,12 @@ class ModelHealthTester(private val repo: ArsuRepository) {
         maxBudget: Int? = null
     ): Boolean {
         if (!runningFlag.compareAndSet(false, true)) return false
-        activeJob = runnerScope.launch {
+        val myRunId = runSeq.incrementAndGet()
+        activeRunId = myRunId
+        val job = runnerScope.launch {
             try {
                 runQueueInternal(
+                    runId = myRunId,
                     candidates = candidates,
                     mode = mode,
                     allowUnapprovedLimitedFree = allowUnapprovedLimitedFree,
@@ -147,10 +152,14 @@ class ModelHealthTester(private val repo: ArsuRepository) {
                     maxBudget = maxBudget
                 )
             } finally {
-                runningFlag.set(false)
-                activeJob = null
+                if (activeRunId == myRunId) {
+                    activeRunId = 0L
+                    activeJob = null
+                    runningFlag.set(false)
+                }
             }
         }
+        activeJob = job
         return true
     }
 
@@ -162,10 +171,15 @@ class ModelHealthTester(private val repo: ArsuRepository) {
         mode: TestingMode = TestingMode.QUICK
     ) {
         if (!runningFlag.compareAndSet(false, true)) return
+        val myRunId = runSeq.incrementAndGet()
+        activeRunId = myRunId
         try {
-            runQueueInternal(candidates, mode, allowUnapprovedLimitedFree, includeDeprecated, maxBudget)
+            runQueueInternal(myRunId, candidates, mode, allowUnapprovedLimitedFree, includeDeprecated, maxBudget)
         } finally {
-            runningFlag.set(false)
+            if (activeRunId == myRunId) {
+                activeRunId = 0L
+                runningFlag.set(false)
+            }
         }
     }
 
@@ -183,39 +197,8 @@ class ModelHealthTester(private val repo: ArsuRepository) {
                 )
             )
         }
-        val ev = candidate.costEvidence
-        if (!candidate.providerType.isCustom) {
-            if (ev == null) {
-                return@withContext recordAndReturn(
-                    candidate, mode,
-                    SingleModelTestOutcome(
-                        candidate.providerId, candidate.modelId, ModelHealthStatus.PRICING_APPROVAL_REQUIRED,
-                        null, null, "Pricing unknown. Refresh or review access."
-                    )
-                )
-            }
-            if (ev.status == CostStatus.PAID || ev.status == CostStatus.UNKNOWN) {
-                return@withContext recordAndReturn(
-                    candidate, mode,
-                    SingleModelTestOutcome(
-                        candidate.providerId, candidate.modelId, ModelHealthStatus.PRICING_APPROVAL_REQUIRED,
-                        null, null, "Skipped paid/unknown model to protect billing."
-                    )
-                )
-            }
-            if (ev.status == CostStatus.LIMITED_FREE && !ev.hardStopVerified &&
-                !candidate.userApprovedLimitedFree && !allowUnapprovedLimitedFree
-            ) {
-                return@withContext recordAndReturn(
-                    candidate, mode,
-                    SingleModelTestOutcome(
-                        candidate.providerId, candidate.modelId, ModelHealthStatus.PRICING_APPROVAL_REQUIRED,
-                        null, null, "Limited free model needs access approval first."
-                    )
-                )
-            }
-        }
-
+        // Test every imported chat-compatible model directly without blocking on Limited Free / Free Only pricing labels.
+        // Non-working models are marked FAILED / DEPRECATED and removed from active My Models automatically.
         val apiKey = if (candidate.providerType.requiresApiKey && !candidate.providerType.isFake) {
             repo.vault.readSecret(candidate.vaultRef)
                 ?: return@withContext recordAndReturn(
@@ -240,42 +223,62 @@ class ModelHealthTester(private val repo: ArsuRepository) {
             TestingMode.STANDARD -> "Reply with OK in one short line."
             TestingMode.FULL_CAPABILITY -> "Return a valid JSON object: {\"status\":\"ok\"}"
         }
+        // Reasoning models (e.g. Nemotron, Qwen) consume initial tokens in reasoning_content before emitting content.
+        val probeMaxTokens = maxOf(mode.maxOutputTokens, 256)
+        val probeTimeoutMs = when (mode) {
+            TestingMode.QUICK -> 12_000L
+            TestingMode.STANDARD -> 18_000L
+            TestingMode.FULL_CAPABILITY -> 25_000L
+        }
 
         try {
-            adapter.streamChat(
-                StreamChatRequest(
-                    turnId = attemptId,
-                    attemptId = attemptId,
-                    config = AdapterConfig(
-                        providerId = candidate.providerId,
-                        providerType = candidate.providerType,
-                        baseUrl = candidate.baseUrl,
-                        customHeaders = candidate.customHeaders,
-                        quotaGroup = candidate.quotaGroup
-                    ),
-                    apiKey = apiKey,
-                    modelId = candidate.modelId,
-                    messages = listOf(ChatTurnMessage(MessageRole.USER, prompt)),
-                    maxOutputTokens = mode.maxOutputTokens,
-                    temperature = 0.0
-                )
-            ).collect { evt ->
-                when (evt) {
-                    is StreamEvent.Delta -> {
-                        if (firstToken == null) firstToken = System.currentTimeMillis() - started
-                        buf.append(evt.text)
+            val completed = kotlinx.coroutines.withTimeoutOrNull(probeTimeoutMs) {
+                adapter.streamChat(
+                    StreamChatRequest(
+                        turnId = attemptId,
+                        attemptId = attemptId,
+                        config = AdapterConfig(
+                            providerId = candidate.providerId,
+                            providerType = candidate.providerType,
+                            baseUrl = candidate.baseUrl,
+                            customHeaders = candidate.customHeaders,
+                            quotaGroup = candidate.quotaGroup
+                        ),
+                        apiKey = apiKey,
+                        modelId = candidate.modelId,
+                        messages = listOf(ChatTurnMessage(MessageRole.USER, prompt)),
+                        maxOutputTokens = probeMaxTokens,
+                        temperature = 0.0
+                    )
+                ).collect { evt ->
+                    when (evt) {
+                        is StreamEvent.Delta -> {
+                            if (firstToken == null) firstToken = System.currentTimeMillis() - started
+                            buf.append(evt.text)
+                            if (mode == TestingMode.QUICK && buf.toString().isNotBlank()) {
+                                adapter.cancel(attemptId)
+                                throw kotlinx.coroutines.CancellationException("QUICK_PROBE_DONE")
+                            }
+                        }
+                        is StreamEvent.Finish -> {
+                            latency = evt.latencyMs
+                            firstToken = evt.firstTokenMs ?: firstToken
+                        }
+                        is StreamEvent.Failure -> failure = evt.error
+                        else -> {}
                     }
-                    is StreamEvent.Finish -> {
-                        latency = evt.latencyMs
-                        firstToken = evt.firstTokenMs ?: firstToken
-                    }
-                    is StreamEvent.Failure -> failure = evt.error
-                    else -> {}
                 }
+            }
+            if (completed == null && failure == null && buf.isEmpty()) {
+                adapter.cancel(attemptId)
+                failure = NormalizedApiError(
+                    ApiErrorKind.TIMEOUT,
+                    safeMessage = "Timed out after ${probeTimeoutMs / 1000}s."
+                )
             }
         } catch (e: CancellationException) {
             adapter.cancel(attemptId)
-            throw e
+            if (e.message != "QUICK_PROBE_DONE") throw e
         } catch (e: Exception) {
             failure = NormalizedApiError(ApiErrorKind.UNKNOWN, safeMessage = LogRedactor.redact(e.message ?: "Test failed"))
         }
@@ -311,9 +314,9 @@ class ModelHealthTester(private val repo: ArsuRepository) {
                 candidate.providerId, candidate.modelId, ModelHealthStatus.ACCESS_DENIED,
                 finalLatency, firstToken, err.safeMessage
             )
-            err.httpCode == 404 -> SingleModelTestOutcome(
+            err.httpCode == 404 || err.httpCode == 410 -> SingleModelTestOutcome(
                 candidate.providerId, candidate.modelId, ModelHealthStatus.DEPRECATED,
-                finalLatency, firstToken, "Model not found (404)."
+                finalLatency, firstToken, if (err.httpCode == 410) "Model retired (410)." else "Model not found (404)."
             )
             err.kind == ApiErrorKind.RATE_LIMITED_429 -> SingleModelTestOutcome(
                 candidate.providerId, candidate.modelId, ModelHealthStatus.RATE_LIMITED,
@@ -353,11 +356,8 @@ class ModelHealthTester(private val repo: ArsuRepository) {
             )
             if (outcome.healthStatus == ModelHealthStatus.WORKING && !candidate.isHidden) {
                 repo.db.modelDao().setInMyModels(candidate.providerId, candidate.modelId, true)
-            } else if (outcome.healthStatus == ModelHealthStatus.DEPRECATED ||
-                outcome.healthStatus == ModelHealthStatus.FAILED ||
-                outcome.healthStatus == ModelHealthStatus.ACCESS_DENIED ||
-                outcome.healthStatus == ModelHealthStatus.PRICING_APPROVAL_REQUIRED
-            ) {
+            } else {
+                // Remove non-working models from My Models while keeping them visible under Failed/Unavailable.
                 repo.db.modelDao().setInMyModels(candidate.providerId, candidate.modelId, false)
             }
         }
@@ -383,13 +383,13 @@ class ModelHealthTester(private val repo: ArsuRepository) {
     }
 
     private suspend fun runQueueInternal(
+        runId: Long,
         candidates: List<RouteCandidate>,
         mode: TestingMode,
         allowUnapprovedLimitedFree: Boolean,
         includeDeprecated: Boolean,
         maxBudget: Int?
     ) = withContext(Dispatchers.IO) {
-        cancelled = false
         paused = false
         val filtered = candidates
             .filter {
@@ -429,9 +429,9 @@ class ModelHealthTester(private val repo: ArsuRepository) {
         )
 
         for (c in unique) {
-            if (cancelled) break
-            while (paused && !cancelled) delay(250)
-            if (cancelled) break
+            if (activeRunId != runId) break
+            while (paused && activeRunId == runId) delay(250)
+            if (activeRunId != runId) break
             if (c.providerId in pausedProviders) continue
 
             _progress.update {

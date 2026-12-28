@@ -3,6 +3,7 @@ package app.arsumind.android.app
 import android.app.Application
 import android.content.Context
 import android.os.StrictMode
+import androidx.work.Constraints
 import androidx.work.CoroutineWorker
 import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.PeriodicWorkRequestBuilder
@@ -12,6 +13,8 @@ import app.arsumind.android.BuildConfig
 import app.arsumind.android.domain.Constants
 import coil.ImageLoader
 import coil.ImageLoaderFactory
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import java.util.concurrent.TimeUnit
 
 class ArsuMindApplication : Application(), ImageLoaderFactory {
@@ -24,13 +27,17 @@ class ArsuMindApplication : Application(), ImageLoaderFactory {
             StrictMode.setThreadPolicy(
                 StrictMode.ThreadPolicy.Builder()
                     .detectNetwork()
+                    .detectDiskReads()
+                    .detectDiskWrites()
                     .penaltyLog()
                     .penaltyDeathOnNetwork()
                     .build()
             )
         }
         container = AppContainer(this)
-        scheduleMaintenance()
+        container.scope.launch(Dispatchers.IO) {
+            scheduleMaintenance()
+        }
     }
 
     override fun newImageLoader(): ImageLoader {
@@ -42,7 +49,13 @@ class ArsuMindApplication : Application(), ImageLoaderFactory {
     }
 
     private fun scheduleMaintenance() {
-        val work = PeriodicWorkRequestBuilder<MaintenanceWorker>(24, TimeUnit.HOURS).build()
+        val constraints = Constraints.Builder()
+            .setRequiresBatteryNotLow(true)
+            .build()
+        val work = PeriodicWorkRequestBuilder<MaintenanceWorker>(24, TimeUnit.HOURS)
+            .setInitialDelay(1, TimeUnit.HOURS)
+            .setConstraints(constraints)
+            .build()
         WorkManager.getInstance(this).enqueueUniquePeriodicWork(
             "arsu_maintenance_cleanup",
             ExistingPeriodicWorkPolicy.KEEP,

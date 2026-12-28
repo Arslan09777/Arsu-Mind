@@ -23,6 +23,7 @@ import app.arsumind.android.domain.DenyReason
 import app.arsumind.android.domain.GateDecision
 import app.arsumind.android.domain.GateRequestContext
 import app.arsumind.android.domain.MessageRole
+import app.arsumind.android.domain.ModelAccessPolicy
 import app.arsumind.android.domain.ModelCapabilities
 import app.arsumind.android.domain.ProviderType
 import app.arsumind.android.domain.RetryPolicy
@@ -91,6 +92,7 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
     val uiState: StateFlow<ChatUiState> = _uiState.asStateFlow()
 
     val strictFreeEnabled: StateFlow<Boolean> = container.strictFreeEnabled
+    val modelAccessPolicy: StateFlow<ModelAccessPolicy> = container.modelAccessPolicy
 
     val candidates: StateFlow<List<RouteCandidate>> = repo
         ?.observeAllRouteCandidates()
@@ -202,6 +204,7 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
             _uiState.update { it.copy(showDiscardTempDialog = true) }
             return
         }
+        stopGeneration()
         clearTempState()
         chatObserveJob?.cancel()
         attachObserveJob?.cancel()
@@ -231,6 +234,9 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
     }
 
     fun confirmDiscardTemporaryChat() {
+        stopGeneration()
+        chatObserveJob?.cancel()
+        attachObserveJob?.cancel()
         clearTempState()
         _uiState.update {
             ChatUiState(mode = ChatMode.AUTO, isTemporary = false, isOfflineDemo = false)
@@ -246,6 +252,7 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
     }
 
     fun startOfflineDemoChat() {
+        stopGeneration()
         chatObserveJob?.cancel()
         attachObserveJob?.cancel()
         val demoCandidate = RouteCandidate(
@@ -428,7 +435,8 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
                     strictFreeEnabled = container.strictFreeEnabled.value,
                     isAutoMode = isAuto,
                     includesContextHistory = true,
-                    hasAttachments = false
+                    hasAttachments = false,
+                    policy = container.modelAccessPolicy.value
                 )
                 val canProceed = if (isAuto) {
                     withContext(Dispatchers.Default) {
@@ -453,6 +461,7 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
                     return@launch
                 }
             }
+            val priorHistory = state.messages.filter { it.createdAtMillis < originalMsg.createdAtMillis }
             if (!state.isTemporary && !state.isOfflineDemo) {
                 repo?.db?.messageDao()?.deactivateBranchFrom(chatId, originalMsg.createdAtMillis)
             } else {
@@ -465,7 +474,8 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
                 parentId = originalMsg.parentId,
                 language = language,
                 paidConfirmedOnce = false,
-                clearComposer = false
+                clearComposer = false,
+                overrideHistory = priorHistory
             )
         }
     }
@@ -550,7 +560,8 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
         clearComposer: Boolean,
         reuseUserMessageId: String? = null,
         replaceAssistantMessageId: String? = null,
-        replaceAssistantCreatedAtMillis: Long? = null
+        replaceAssistantCreatedAtMillis: Long? = null,
+        overrideHistory: List<MessageEntity>? = null
     ) {
         stoppedByUser = false
         val turnId = UUID.randomUUID().toString()
@@ -560,6 +571,7 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
         activeStreamJob = viewModelScope.launch {
             var chatId: String? = null
             var assistantMsg: MessageEntity? = null
+            var activeBuffer: StringBuilder? = null
             val state = _uiState.value
             val ephemeral = state.isTemporary || state.isOfflineDemo
             try {
@@ -582,7 +594,8 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
 
                 val excludedIds = setOfNotNull(reuseUserMessageId, replaceAssistantMessageId)
                 // Skip blank/failed turns so strict alternating-role APIs never receive empty assistant content.
-                val historyMessages = state.messages.filter {
+                val sourceMessages = overrideHistory ?: state.messages
+                val historyMessages = sourceMessages.filter {
                     it.id !in excludedIds &&
                         it.content.isNotBlank() &&
                         (it.role == MessageRole.USER.name || it.role == MessageRole.ASSISTANT.name)
@@ -867,6 +880,7 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
                     }
 
                     val buffer = StringBuilder()
+                    activeBuffer = buffer
                     var lastFlushMs = 0L
                     var hasEmittedOutput = false
                     var attemptFailed: app.arsumind.android.domain.NormalizedApiError? = null
@@ -1099,6 +1113,18 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
             } catch (e: CancellationException) {
                 currentAttemptId?.let { container.providerRegistry.cancelAllForAttempt(it) }
                 currentAttemptId = null
+                val targetChatId = chatId
+                val targetMsg = assistantMsg
+                if (stoppedByUser && targetChatId != null && targetMsg != null) {
+                    val stoppedText = activeBuffer?.toString() ?: targetMsg.content
+                    withContext(kotlinx.coroutines.NonCancellable) {
+                        saveMessage(
+                            targetChatId,
+                            targetMsg.copy(content = stoppedText, state = TurnState.STOPPED.name),
+                            ephemeral
+                        )
+                    }
+                }
                 throw e
             } catch (e: Exception) {
                 val norm = ErrorNormalizer.fromException(e)

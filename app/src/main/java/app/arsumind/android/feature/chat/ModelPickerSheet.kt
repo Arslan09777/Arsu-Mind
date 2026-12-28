@@ -10,6 +10,8 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -69,6 +71,7 @@ fun ModelPickerBottomSheet(
     isAutoMode: Boolean,
     strictFreeEnabled: Boolean,
     hasPendingImages: Boolean,
+    policy: app.arsumind.android.domain.ModelAccessPolicy = app.arsumind.android.domain.ModelAccessPolicy(allowPaidModels = !strictFreeEnabled),
     onSelectAuto: () -> Unit,
     onSelectManual: (RouteCandidate) -> Unit,
     onOpenModelsManager: () -> Unit,
@@ -94,6 +97,8 @@ fun ModelPickerBottomSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .navigationBarsPadding()
+                .imePadding()
                 .padding(horizontal = ArsuSpacing.horizontalMargin)
                 .padding(bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
@@ -191,14 +196,12 @@ fun ModelPickerBottomSheet(
                 }
 
                 // STRICT WORKING MODELS ONLY: never show untested, failed, hidden, deprecated, or non-chat models.
-                val filtered = remember(candidates, filterMode, searchQuery, strictFreeEnabled) {
+                val filtered = remember(candidates, filterMode, searchQuery, strictFreeEnabled, policy) {
                     app.arsumind.android.domain.ModelSelectorFilter.filterWorkingModels(
                         candidates = candidates,
                         filter = filterMode,
                         searchQuery = searchQuery,
-                        policy = app.arsumind.android.domain.ModelAccessPolicy(
-                            allowPaidModels = !strictFreeEnabled
-                        )
+                        policy = policy
                     )
                 }
 
@@ -236,6 +239,7 @@ fun ModelPickerBottomSheet(
                                     includesContextHistory = false,
                                     hasAttachments = hasPendingImages,
                                     paidConfirmedByUserOnce = false,
+                                    policy = policy,
                                     nowMillis = now
                                 )
                             )

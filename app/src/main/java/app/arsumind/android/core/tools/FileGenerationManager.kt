@@ -1,5 +1,6 @@
 package app.arsumind.android.core.tools
 
+import android.content.ClipData
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -46,6 +47,7 @@ class FileGenerationManager(
         Intent(Intent.ACTION_SEND).apply {
             type = entity.mimeType
             putExtra(Intent.EXTRA_STREAM, uri)
+            clipData = ClipData.newRawUri(entity.name, uri)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
     }
@@ -53,6 +55,7 @@ class FileGenerationManager(
     fun openIntent(entity: GeneratedFileEntity): Result<Intent> = getShareUri(entity).map { uri ->
         Intent(Intent.ACTION_VIEW).apply {
             setDataAndType(uri, entity.mimeType)
+            clipData = ClipData.newRawUri(entity.name, uri)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
     }

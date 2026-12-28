@@ -138,7 +138,7 @@ fun ModelTestingScreen(
             val started = repo?.modelHealthTester?.startQueue(
                 candidates = list,
                 mode = selectedMode,
-                allowUnapprovedLimitedFree = !container.strictFreeEnabled.value && policy.enableLimitedFreeModels,
+                allowUnapprovedLimitedFree = true,
                 includeDeprecated = false
             ) ?: false
             scope.launch {
@@ -155,14 +155,17 @@ fun ModelTestingScreen(
             refreshing = true
             scope.launch {
                 var total = 0
-                credentials.filter { it.enabled }.forEach { cred ->
-                    val res = repo?.testAndSyncModels(cred.id)
-                    if (res != null) total += res.models.size
+                try {
+                    credentials.filter { it.enabled }.forEach { cred ->
+                        val res = repo?.testAndSyncModels(cred.id)
+                        if (res != null) total += res.models.size
+                    }
+                    snackbar.showSnackbar(
+                        if (isHl) "$total models refresh ho gaye." else "Refreshed $total models."
+                    )
+                } finally {
+                    refreshing = false
                 }
-                refreshing = false
-                snackbar.showSnackbar(
-                    if (isHl) "$total models refresh ho gaye." else "Refreshed $total models."
-                )
             }
         }
     }

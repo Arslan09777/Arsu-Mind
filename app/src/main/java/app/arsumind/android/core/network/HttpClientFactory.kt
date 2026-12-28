@@ -20,14 +20,17 @@ object HttpClientFactory {
         return OkHttpClient.Builder()
             .followRedirects(false)
             .followSslRedirects(false)
-            .retryOnConnectionFailure(false) // Explicit retry policy in domain layer only
+            .retryOnConnectionFailure(true) // Allow IPv6 -> IPv4 route fallback & stale pooled socket recovery
             .connectTimeout(connectTimeoutSeconds, TimeUnit.SECONDS)
             .readTimeout(readTimeoutSeconds, TimeUnit.SECONDS)
             .writeTimeout(30L, TimeUnit.SECONDS)
             .addNetworkInterceptor { chain ->
                 val req = chain.request()
                 val host = req.url.host
-                if (HostValidator.isBlockedHost(host)) {
+                val resolvedAddr = chain.connection()?.route()?.socketAddress?.address
+                if (HostValidator.isBlockedHost(host) ||
+                    (resolvedAddr != null && HostValidator.isBlockedAddress(resolvedAddr))
+                ) {
                     throw IOException("Blocked destination host")
                 }
                 chain.proceed(req)

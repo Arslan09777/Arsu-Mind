@@ -274,9 +274,9 @@ fun ApiKeysScreen(
                                                 style = ArsuType.metadata,
                                                 color = colors.secondaryText
                                             )
-                                            Row(
+                                            androidx.compose.foundation.layout.FlowRow(
                                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                                verticalAlignment = Alignment.CenterVertically
+                                                verticalArrangement = Arrangement.spacedBy(0.dp)
                                             ) {
                                                 TextButton(
                                                     enabled = !testProgress.isRunning,
@@ -287,7 +287,7 @@ fun ApiKeysScreen(
                                                         scope.launch {
                                                             repo?.modelHealthTester?.runQueue(
                                                                 eligible,
-                                                                allowUnapprovedLimitedFree = policy.enableLimitedFreeModels || type.isCustom
+                                                                allowUnapprovedLimitedFree = true
                                                             )
                                                         }
                                                     },
@@ -310,7 +310,7 @@ fun ApiKeysScreen(
                                                         scope.launch {
                                                             repo?.modelHealthTester?.runQueue(
                                                                 failed,
-                                                                allowUnapprovedLimitedFree = policy.enableLimitedFreeModels || type.isCustom
+                                                                allowUnapprovedLimitedFree = true
                                                             )
                                                         }
                                                     },

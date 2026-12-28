@@ -226,11 +226,19 @@ object XlsxGenerator {
     fun readFirstSheetRows(file: File): List<List<String>> {
         if (!file.exists()) return emptyList()
         ZipFile(file).use { zip ->
-            val entry = zip.getEntry("xl/worksheets/sheet1.xml") ?: return emptyList()
             val factory = DocumentBuilderFactory.newInstance().apply {
                 isNamespaceAware = false
                 runCatching { setFeature("http://apache.org/xml/features/disallow-doctype-decl", true) }
             }
+            val sharedStrings = mutableListOf<String>()
+            zip.getEntry("xl/sharedStrings.xml")?.let { sstEntry ->
+                val sstDoc = zip.getInputStream(sstEntry).use { factory.newDocumentBuilder().parse(it) }
+                val siNodes = sstDoc.getElementsByTagName("si")
+                for (i in 0 until siNodes.length) {
+                    sharedStrings.add(siNodes.item(i).textContent.orEmpty())
+                }
+            }
+            val entry = zip.getEntry("xl/worksheets/sheet1.xml") ?: return emptyList()
             val doc = zip.getInputStream(entry).use { factory.newDocumentBuilder().parse(it) }
             val rowNodes = doc.getElementsByTagName("row")
             val rows = mutableListOf<List<String>>()
@@ -241,12 +249,18 @@ object XlsxGenerator {
                 for (j in 0 until children.length) {
                     val cell = children.item(j)
                     if (cell.nodeName != "c") continue
+                    val cellType = cell.attributes?.getNamedItem("t")?.nodeValue
                     var textVal = ""
                     val cChildren = cell.childNodes
                     for (k in 0 until cChildren.length) {
                         val sub = cChildren.item(k)
                         when (sub.nodeName) {
-                            "v" -> textVal = sub.textContent.orEmpty()
+                            "v" -> {
+                                val raw = sub.textContent.orEmpty()
+                                textVal = if (cellType == "s") {
+                                    raw.toIntOrNull()?.let { idx -> sharedStrings.getOrNull(idx) } ?: raw
+                                } else raw
+                            }
                             "is" -> textVal = sub.textContent.orEmpty()
                         }
                     }

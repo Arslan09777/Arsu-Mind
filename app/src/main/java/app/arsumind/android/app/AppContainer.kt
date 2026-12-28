@@ -31,8 +31,8 @@ class AppContainer(context: Context) {
     val vault = KeystoreVault(appContext)
     val attachmentStore = AttachmentStore(appContext, vault)
     val appLockManager = AppLockManager()
-    val httpClient = HttpClientFactory.create()
-    val providerRegistry = ProviderRegistry(httpClient)
+    val httpClient by lazy { HttpClientFactory.create() }
+    val providerRegistry by lazy { ProviderRegistry(httpClient) }
 
     private val _keystoreInvalidated = MutableStateFlow(false)
     val keystoreInvalidated: StateFlow<Boolean> = _keystoreInvalidated.asStateFlow()
@@ -63,8 +63,9 @@ class AppContainer(context: Context) {
         scope.launch { preferencesStore.updateModelAccessPolicy(policy) }
     }
 
-    // Strict Free Mode ALWAYS defaults ON at every app launch (never persisted OFF).
-    private val _strictFreeEnabled = MutableStateFlow(true)
+    // Default OFF so all imported & tested working models work without "Free only / Limited free" blocking.
+    // Users can still toggle Strict Free Mode ON in Settings anytime.
+    private val _strictFreeEnabled = MutableStateFlow(false)
     val strictFreeEnabled: StateFlow<Boolean> = _strictFreeEnabled.asStateFlow()
 
     fun setStrictFreeEnabled(enabled: Boolean) {

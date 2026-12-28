@@ -138,6 +138,7 @@ fun ChatScreen(
 ) {
     val state by viewModel.uiState.collectAsState()
     val strictFree by viewModel.strictFreeEnabled.collectAsState()
+    val modelPolicy by viewModel.modelAccessPolicy.collectAsState()
     val candidates by viewModel.candidates.collectAsState()
 
     val colors = ArsuTheme.colors
@@ -152,9 +153,9 @@ fun ChatScreen(
     var exporting by remember { mutableStateOf(false) }
     val hl = language == AppLanguage.HINGLISH
     export?.let { (msg, kind) ->
-        var title by remember(msg.id) { mutableStateOf(DocumentLayout.title(msg.content)) }
-        var draft by remember(msg.id) { mutableStateOf(msg.content) }
-        var error by remember { mutableStateOf<String?>(null) }
+        var title by remember(msg.id, kind) { mutableStateOf(DocumentLayout.title(msg.content)) }
+        var draft by remember(msg.id, kind) { mutableStateOf(msg.content) }
+        var error by remember(msg.id, kind) { mutableStateOf<String?>(null) }
         AlertDialog(
             onDismissRequest = { if (!exporting) export = null },
             containerColor = colors.raisedSheet,
@@ -211,7 +212,7 @@ fun ChatScreen(
     var showAttachMenu by remember { mutableStateOf(false) }
     var editingMessage by remember { mutableStateOf<MessageEntity?>(null) }
     var editingText by remember { mutableStateOf("") }
-    var pendingCameraUri by remember { mutableStateOf<Uri?>(null) }
+    var pendingCameraUri by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf<Uri?>(null) }
 
     val photoPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
@@ -429,7 +430,11 @@ fun ChatScreen(
                                         type = "text/plain"
                                         putExtra(Intent.EXTRA_TEXT, msg.content)
                                     }
-                                    context.startActivity(Intent.createChooser(send, s.share))
+                                    runCatching {
+                                        context.startActivity(Intent.createChooser(send, s.share))
+                                    }.onFailure {
+                                        scope.launch { snackbar.showSnackbar("No app available to share.") }
+                                    }
                                 },
                                 onExport = { kind -> export = msg to kind },
                                 onDelete = { viewModel.deleteMessage(msg) },
@@ -549,7 +554,12 @@ fun ChatScreen(
                                             file
                                         )
                                         pendingCameraUri = uri
-                                        cameraLauncher.launch(uri)
+                                        runCatching {
+                                            cameraLauncher.launch(uri)
+                                        }.onFailure {
+                                            pendingCameraUri = null
+                                            scope.launch { snackbar.showSnackbar("Camera app unavailable.") }
+                                        }
                                     }
                                 )
                             }
@@ -627,6 +637,7 @@ fun ChatScreen(
             isAutoMode = state.pinnedCandidate == null,
             strictFreeEnabled = strictFree,
             hasPendingImages = state.pendingAttachments.isNotEmpty(),
+            policy = modelPolicy,
             onSelectAuto = { viewModel.selectAutoMode() },
             onSelectManual = { viewModel.selectManualModel(it) },
             onOpenModelsManager = onOpenModelsManager,

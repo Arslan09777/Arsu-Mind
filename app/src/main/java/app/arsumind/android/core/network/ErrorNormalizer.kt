@@ -52,6 +52,15 @@ object ErrorNormalizer {
                 httpCode = code,
                 safeMessage = parsedMsg ?: "Invalid request input or unsupported model parameter."
             )
+            404, 410 -> NormalizedApiError(
+                kind = ApiErrorKind.INVALID_INPUT_400,
+                httpCode = code,
+                safeMessage = parsedMsg ?: if (code == 410) {
+                    "Model retired or removed by provider (HTTP 410). Refresh models."
+                } else {
+                    "Model or endpoint not found (HTTP 404). Refresh models."
+                }
+            )
             413 -> NormalizedApiError(
                 kind = ApiErrorKind.PAYLOAD_TOO_LARGE_413,
                 httpCode = code,
@@ -95,10 +104,24 @@ object ErrorNormalizer {
                 safeMessage = "Connection timed out.",
                 isRetryablePreOutput = true
             )
-            is IOException -> NormalizedApiError(
-                kind = ApiErrorKind.OFFLINE,
-                safeMessage = LogRedactor.redact(e.message ?: "Network error")
+            is javax.net.ssl.SSLException -> NormalizedApiError(
+                kind = ApiErrorKind.UNKNOWN,
+                safeMessage = "Secure TLS connection failed: ${LogRedactor.redact(e.message ?: "TLS error")}"
             )
+            is IOException -> {
+                val msg = LogRedactor.redact(e.message ?: "Network error")
+                if (msg.contains("Blocked destination host", ignoreCase = true)) {
+                    NormalizedApiError(
+                        kind = ApiErrorKind.POLICY_BLOCKED,
+                        safeMessage = msg
+                    )
+                } else {
+                    NormalizedApiError(
+                        kind = ApiErrorKind.OFFLINE,
+                        safeMessage = msg
+                    )
+                }
+            }
             is IllegalStateException,
             is IllegalArgumentException,
             is NullPointerException,
@@ -157,7 +180,10 @@ object ErrorNormalizer {
             val errObj = obj["error"]
             when (errObj) {
                 is JsonObject -> errObj["message"]?.jsonPrimitive?.contentOrNull
-                else -> errObj?.jsonPrimitive?.contentOrNull ?: obj["message"]?.jsonPrimitive?.contentOrNull
+                else -> errObj?.jsonPrimitive?.contentOrNull
+                    ?: obj["message"]?.jsonPrimitive?.contentOrNull
+                    ?: obj["detail"]?.jsonPrimitive?.contentOrNull
+                    ?: obj["title"]?.jsonPrimitive?.contentOrNull
             }
         }.getOrNull() ?: return null
         return LogRedactor.redact(msg).take(240).ifBlank { null }

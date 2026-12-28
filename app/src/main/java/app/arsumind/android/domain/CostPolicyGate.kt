@@ -136,7 +136,7 @@ object CostPolicyGate {
         // 5b. Custom APIs are user-managed: never block purely because pricing metadata is missing.
         if (candidate.providerType.isCustom) {
             val evStatus = candidate.costEvidence?.status ?: CostStatus.UNKNOWN
-            return if (evStatus == CostStatus.PAID && !ctx.policy.allowPaidModels && ctx.strictFreeEnabled) {
+            return if (evStatus == CostStatus.PAID && ctx.strictFreeEnabled) {
                 GateDecision.Deny(DenyReason.PAID_BLOCKED_STRICT_FREE, "Paid model blocked by Strict Free policy.", CostStatus.PAID)
             } else {
                 GateDecision.Allow(candidate, if (evStatus == CostStatus.UNKNOWN) CostStatus.LOCAL else evStatus)
@@ -161,7 +161,7 @@ object CostPolicyGate {
         }
 
         // 7. Extra paid feature risk (paid search/image/cache/reasoning) blocks free path.
-        if (evidence.hasPaidExtrasRisk && (ctx.strictFreeEnabled || ctx.isAutoMode) && !ctx.policy.allowPaidModels) {
+        if (evidence.hasPaidExtrasRisk && (ctx.strictFreeEnabled || (ctx.isAutoMode && !ctx.policy.allowPaidModels))) {
             return GateDecision.Deny(
                 reason = DenyReason.PAID_EXTRAS_RISK,
                 detail = "Model may incur paid extra feature charges.",
@@ -201,7 +201,7 @@ object CostPolicyGate {
                         detail = "Paid model blocked in Smart Auto.",
                         status = CostStatus.PAID
                     )
-                    ctx.strictFreeEnabled && !ctx.policy.allowPaidModels -> GateDecision.Deny(
+                    ctx.strictFreeEnabled -> GateDecision.Deny(
                         reason = DenyReason.PAID_BLOCKED_STRICT_FREE,
                         detail = "Paid model blocked by Strict Free policy.",
                         status = CostStatus.PAID

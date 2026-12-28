@@ -33,6 +33,7 @@ import java.util.concurrent.atomic.AtomicReference
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
@@ -76,7 +77,14 @@ class GeminiAdapter(
     }
 
     override suspend fun testAuth(config: AdapterConfig, apiKey: String): AuthTestResult = withContext(Dispatchers.IO) {
-        val res = listModels(config, apiKey)
+        val trimmed = apiKey.trim()
+        if (trimmed.isEmpty()) {
+            return@withContext AuthTestResult(
+                status = CredentialStatus.REJECTED,
+                error = NormalizedApiError(ApiErrorKind.UNAUTHORIZED_401, safeMessage = "API key cannot be empty.")
+            )
+        }
+        val res = listModels(config, trimmed)
         res.fold(
             onSuccess = { models ->
                 AuthTestResult(
@@ -105,11 +113,14 @@ class GeminiAdapter(
         apiKey: String
     ): Result<List<DiscoveredModel>> = withContext(Dispatchers.IO) {
         val baseUrl = validateConfig(config).getOrElse { return@withContext Result.failure(it) }
-        val req = Request.Builder()
+        val reqBuilder = Request.Builder()
             .url("$baseUrl/models")
             .header("x-goog-api-key", apiKey)
             .get()
-            .build()
+        HostValidator.sanitizeCustomHeaders(config.customHeaders).forEach { (k, v) ->
+            reqBuilder.header(k, v)
+        }
+        val req = reqBuilder.build()
 
         try {
             client.newCall(req).execute().use { resp ->
@@ -119,19 +130,19 @@ class GeminiAdapter(
                         ApiFailureException(ErrorNormalizer.fromHttpStatus(resp.code, body, resp.headers))
                     )
                 }
-                val root = json.parseToJsonElement(body).jsonObject
-                val arr = root["models"]?.jsonArray ?: JsonArray(emptyList())
+                val root = json.parseToJsonElement(body) as? JsonObject ?: return@withContext Result.success(emptyList())
+                val arr = root["models"] as? JsonArray ?: JsonArray(emptyList())
                 val now = System.currentTimeMillis()
                 val models = arr.mapNotNull { elem ->
-                    val obj = elem.jsonObject
-                    val rawName = obj["name"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
+                    val obj = elem as? JsonObject ?: return@mapNotNull null
+                    val rawName = (obj["name"] as? JsonPrimitive)?.contentOrNull ?: return@mapNotNull null
                     val id = rawName.removePrefix("models/")
-                    val methods = obj["supportedGenerationMethods"]?.jsonArray
-                        ?.mapNotNull { it.jsonPrimitive.contentOrNull } ?: emptyList()
+                    val methods = (obj["supportedGenerationMethods"] as? JsonArray)
+                        ?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull } ?: emptyList()
                     if (!methods.contains("generateContent")) return@mapNotNull null
 
-                    val displayName = obj["displayName"]?.jsonPrimitive?.contentOrNull ?: id
-                    val ctx = obj["inputTokenLimit"]?.jsonPrimitive?.intOrNull ?: 1_000_000
+                    val displayName = (obj["displayName"] as? JsonPrimitive)?.contentOrNull ?: id
+                    val ctx = (obj["inputTokenLimit"] as? JsonPrimitive)?.intOrNull ?: 1_000_000
                     DiscoveredModel(
                         modelId = id,
                         displayName = displayName,
@@ -197,13 +208,16 @@ class GeminiAdapter(
 
                 val cleanModel = request.modelId.removePrefix("models/")
                 val payload = buildGeminiPayload(request)
-                val req = Request.Builder()
+                val reqBuilder = Request.Builder()
                     .url("$baseUrl/models/$cleanModel:streamGenerateContent?alt=sse")
                     .header("x-goog-api-key", request.apiKey)
                     .header("Accept", "text/event-stream")
                     .header("Content-Type", "application/json")
                     .post(payload.toString().toRequestBody(jsonMedia))
-                    .build()
+                HostValidator.sanitizeCustomHeaders(request.config.customHeaders).forEach { (k, v) ->
+                    reqBuilder.header(k, v)
+                }
+                val req = reqBuilder.build()
 
                 val call = client.newCall(req)
                 callRef.set(call)
@@ -211,6 +225,7 @@ class GeminiAdapter(
                 val startedAt = System.currentTimeMillis()
                 var firstTokenAt: Long? = null
                 var finishReason = "STOP"
+                var sawTerminalReason = false
                 var emittedFailure = false
 
                 call.execute().use { resp ->
@@ -234,11 +249,11 @@ class GeminiAdapter(
                             if (call.isCanceled() || !isActive) return@parseStream false
                             val data = evt.data.trim()
                             if (data.isEmpty()) return@parseStream true
-                            val root = runCatching { json.parseToJsonElement(data).jsonObject }.getOrNull()
+                            val root = runCatching { json.parseToJsonElement(data) as? JsonObject }.getOrNull()
                                 ?: return@parseStream true
 
-                            root["error"]?.jsonObject?.let { errObj ->
-                                val msg = errObj["message"]?.jsonPrimitive?.contentOrNull
+                            (root["error"] as? JsonObject)?.let { errObj ->
+                                val msg = (errObj["message"] as? JsonPrimitive)?.contentOrNull
                                 emittedFailure = true
                                 trySend(
                                     StreamEvent.Failure(
@@ -248,9 +263,12 @@ class GeminiAdapter(
                                 return@parseStream false
                             }
 
-                            root["candidates"]?.jsonArray?.firstOrNull()?.jsonObject?.let { cand ->
-                                cand["finishReason"]?.jsonPrimitive?.contentOrNull?.let { fr ->
-                                    finishReason = fr
+                            ((root["candidates"] as? JsonArray)?.firstOrNull() as? JsonObject)?.let { cand ->
+                                (cand["finishReason"] as? JsonPrimitive)?.contentOrNull?.let { fr ->
+                                    if (fr != "null" && fr.isNotBlank()) {
+                                        finishReason = fr
+                                        sawTerminalReason = true
+                                    }
                                     if (fr == "SAFETY" || fr == "PROHIBITED_CONTENT" || fr == "RECITATION") {
                                         emittedFailure = true
                                         trySend(
@@ -261,9 +279,9 @@ class GeminiAdapter(
                                         return@parseStream false
                                     }
                                 }
-                                val parts = cand["content"]?.jsonObject?.get("parts")?.jsonArray
+                                val parts = (cand["content"] as? JsonObject)?.get("parts") as? JsonArray
                                 parts?.forEach { p ->
-                                    val text = p.jsonObject["text"]?.jsonPrimitive?.contentOrNull
+                                    val text = ((p as? JsonObject)?.get("text") as? JsonPrimitive)?.contentOrNull
                                     if (!text.isNullOrEmpty()) {
                                         if (firstTokenAt == null) firstTokenAt = System.currentTimeMillis()
                                         trySend(StreamEvent.Delta(text))
@@ -271,15 +289,28 @@ class GeminiAdapter(
                                 }
                             }
 
-                            root["usageMetadata"]?.jsonObject?.let { um ->
-                                val prompt = um["promptTokenCount"]?.jsonPrimitive?.intOrNull
-                                val comp = um["candidatesTokenCount"]?.jsonPrimitive?.intOrNull
-                                val total = um["totalTokenCount"]?.jsonPrimitive?.intOrNull
+                            (root["usageMetadata"] as? JsonObject)?.let { um ->
+                                val prompt = (um["promptTokenCount"] as? JsonPrimitive)?.intOrNull
+                                val comp = (um["candidatesTokenCount"] as? JsonPrimitive)?.intOrNull
+                                val total = (um["totalTokenCount"] as? JsonPrimitive)?.intOrNull
                                 if (prompt != null || comp != null || total != null) {
                                     trySend(StreamEvent.Usage(TokenUsage(prompt, comp, total, null, UsageSource.PROVIDER)))
                                 }
                             }
                             true
+                        },
+                        onIncompleteEof = {
+                            if (!sawTerminalReason && !emittedFailure && !call.isCanceled() && isActive) {
+                                emittedFailure = true
+                                trySend(
+                                    StreamEvent.Failure(
+                                        NormalizedApiError(
+                                            ApiErrorKind.INCOMPLETE_STREAM,
+                                            safeMessage = "Connection ended before completion marker."
+                                        )
+                                    )
+                                )
+                            }
                         }
                     )
 
@@ -346,8 +377,12 @@ class GeminiAdapter(
             .forEach { msg ->
                 if (nonSystem.isEmpty() && msg.role == MessageRole.ASSISTANT) return@forEach
                 val last = nonSystem.lastOrNull()
-                if (last != null && last.role == msg.role && last.attachments.isEmpty() && msg.attachments.isEmpty()) {
-                    nonSystem[nonSystem.lastIndex] = last.copy(content = "${last.content}\n\n${msg.content}")
+                if (last != null && last.role == msg.role) {
+                    val combinedText = listOf(last.content, msg.content).filter { it.isNotBlank() }.joinToString("\n\n")
+                    nonSystem[nonSystem.lastIndex] = last.copy(
+                        content = combinedText,
+                        attachments = last.attachments + msg.attachments
+                    )
                 } else {
                     nonSystem.add(msg)
                 }
